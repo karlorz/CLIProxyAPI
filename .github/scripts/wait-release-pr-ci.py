@@ -14,6 +14,11 @@ REQUIRED_SKIP_JOBS = {
     "pr-test-build": "skip-bot-release-pr",
     "translator-path-guard": "skip-bot-release-pr",
 }
+REQUIRED_WORKFLOW_PATHS = {
+    "pr-test-build": ".github/workflows/pr-test-build.yml",
+    "translator-path-guard": ".github/workflows/pr-path-guard.yml",
+}
+TRUSTED_HEAD_BRANCH = "bot/release-pr"
 FAILED_CONCLUSIONS = {"failure", "cancelled", "timed_out", "startup_failure"}
 DEFAULT_TIMEOUT_SECS = 180
 DEFAULT_POLL_SECS = 5
@@ -24,33 +29,59 @@ def gh_json(path: str) -> Any:
 
 
 def is_trusted_waiting_run(run: dict[str, Any], sha: str) -> bool:
+    name = str(run.get("name") or "")
     return (
-        run.get("name") in REQUIRED_SKIP_JOBS
+        name in REQUIRED_SKIP_JOBS
+        and run.get("path") == REQUIRED_WORKFLOW_PATHS.get(name)
+        and run.get("head_branch") == TRUSTED_HEAD_BRANCH
         and run.get("head_sha") == sha
         and (run.get("event") or "") == "pull_request"
         and (run.get("conclusion") or "").lower() == "action_required"
     )
 
 
-def approve_trusted_waiting_run(repo: str, sha: str, run: dict[str, Any]) -> None:
-    if not is_trusted_waiting_run(run, sha):
-        return
-    run_id = run.get("id")
-    if not run_id:
-        return
-    try:
-        subprocess.check_call(
-            [
-                "gh",
-                "api",
-                "--method",
-                "POST",
-                f"repos/{repo}/actions/runs/{run_id}/approve",
-            ]
+class TrustedRunApprover:
+    """POST-approve a waiting run at most once per run ID per helper invocation."""
+
+    def __init__(self) -> None:
+        self.attempted: set[int] = set()
+        self.denied: set[int] = set()
+
+    def approve(self, repo: str, sha: str, run: dict[str, Any]) -> None:
+        if not is_trusted_waiting_run(run, sha):
+            return
+        run_id = run.get("id")
+        if run_id is None:
+            return
+        run_id = int(run_id)
+        if run_id in self.denied:
+            raise SystemExit(
+                f"approval already denied for trusted run {run_id}; refusing merge"
+            )
+        if run_id in self.attempted:
+            return
+        self.attempted.add(run_id)
+        try:
+            subprocess.check_call(
+                [
+                    "gh",
+                    "api",
+                    "--method",
+                    "POST",
+                    f"repos/{repo}/actions/runs/{run_id}/approve",
+                ]
+            )
+        except subprocess.CalledProcessError as err:
+            self.denied.add(run_id)
+            raise SystemExit(
+                f"approval denied for trusted run {run_id} "
+                f"({run.get('name')} {run.get('path')}): {err}"
+            ) from err
+        print(
+            f"approved trusted waiting run {run_id} for {run.get('name')} "
+            f"path={run.get('path')} head_branch={run.get('head_branch')} at {sha}",
+            flush=True,
         )
-        print(f"approved trusted waiting run {run_id} for {run.get('name')} at {sha}", flush=True)
-    except subprocess.CalledProcessError as err:
-        print(f"approve trusted run {run_id} failed: {err}", file=sys.stderr, flush=True)
 
 
 def validate_release_pr(repo: str, pr_number: str, sha: str) -> None:
@@ -84,7 +115,11 @@ def validate_release_pr(repo: str, pr_number: str, sha: str) -> None:
         )
 
 
-def snapshot(repo: str, sha: str) -> dict[str, dict[str, Any]]:
+def snapshot(
+    repo: str,
+    sha: str,
+    approver: TrustedRunApprover | None = None,
+) -> dict[str, dict[str, Any]]:
     runs = gh_json(
         f"repos/{repo}/actions/runs?head_sha={sha}&event=pull_request&per_page=100"
     ).get("workflow_runs") or []
@@ -107,7 +142,8 @@ def snapshot(repo: str, sha: str) -> dict[str, dict[str, Any]]:
         if job is None:
             run_conclusion = (run.get("conclusion") or "").lower()
             if is_trusted_waiting_run(run, sha):
-                approve_trusted_waiting_run(repo, sha, run)
+                if approver is not None:
+                    approver.approve(repo, sha, run)
                 state[workflow_name] = {
                     "kind": "pending_run",
                     "run": run.get("html_url"),
@@ -219,10 +255,11 @@ def main() -> int:
         f"for PR {pr_number} head {sha} (pat={token_is_pat})",
         flush=True,
     )
+    approver = TrustedRunApprover()
     deadline = time.monotonic() + timeout_secs
     last: dict[str, dict[str, Any]] | None = None
     while time.monotonic() < deadline:
-        last = snapshot(repo, sha)
+        last = snapshot(repo, sha, approver)
         print("pr_ci_wait snapshot: " + json.dumps(last), flush=True)
         decision = decide(last, token_is_pat, timed_out=False)
         if decision == "success":
