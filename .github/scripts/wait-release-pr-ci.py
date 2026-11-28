@@ -23,6 +23,36 @@ def gh_json(path: str) -> Any:
     return json.loads(subprocess.check_output(["gh", "api", path], text=True))
 
 
+def is_trusted_waiting_run(run: dict[str, Any], sha: str) -> bool:
+    return (
+        run.get("name") in REQUIRED_SKIP_JOBS
+        and run.get("head_sha") == sha
+        and (run.get("event") or "") == "pull_request"
+        and (run.get("conclusion") or "").lower() == "action_required"
+    )
+
+
+def approve_trusted_waiting_run(repo: str, sha: str, run: dict[str, Any]) -> None:
+    if not is_trusted_waiting_run(run, sha):
+        return
+    run_id = run.get("id")
+    if not run_id:
+        return
+    try:
+        subprocess.check_call(
+            [
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                f"repos/{repo}/actions/runs/{run_id}/approve",
+            ]
+        )
+        print(f"approved trusted waiting run {run_id} for {run.get('name')} at {sha}", flush=True)
+    except subprocess.CalledProcessError as err:
+        print(f"approve trusted run {run_id} failed: {err}", file=sys.stderr, flush=True)
+
+
 def validate_release_pr(repo: str, pr_number: str, sha: str) -> None:
     pull = gh_json(f"repos/{repo}/pulls/{pr_number}")
     head = pull.get("head") or {}
@@ -76,6 +106,14 @@ def snapshot(repo: str, sha: str) -> dict[str, dict[str, Any]]:
         job = next((item for item in jobs if item.get("name") == job_name), None)
         if job is None:
             run_conclusion = (run.get("conclusion") or "").lower()
+            if is_trusted_waiting_run(run, sha):
+                approve_trusted_waiting_run(repo, sha, run)
+                state[workflow_name] = {
+                    "kind": "pending_run",
+                    "run": run.get("html_url"),
+                    "conclusion": run_conclusion,
+                }
+                continue
             if (
                 run.get("status") == "completed"
                 and run_conclusion in FAILED_CONCLUSIONS
