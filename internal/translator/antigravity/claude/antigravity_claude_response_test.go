@@ -1837,7 +1837,9 @@ func TestConvertAntigravityResponseToClaudeStream_PartlessSafetyClosesMessageWit
 	}
 }
 
-func TestConvertAntigravityResponseToClaudeStream_PartlessMalformedFunctionCallClosesMessage(t *testing.T) {
+// Partless MALFORMED_FUNCTION_CALL is a retryable api_error, matching
+// TestConvertAntigravityResponseToClaudeStream_MalformedFunctionCallEmitsAPIError.
+func TestConvertAntigravityResponseToClaudeStream_PartlessMalformedFunctionCallEmitsError(t *testing.T) {
 	requestJSON := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
 	chunk := []byte(`{
 		"response": {
@@ -1861,36 +1863,44 @@ func TestConvertAntigravityResponseToClaudeStream_PartlessMalformedFunctionCallC
 	output = append(output, bytes.Join(ConvertAntigravityResponseToClaude(ctx, "claude-opus-5-5", requestJSON, requestJSON, []byte("[DONE]"), &param), nil)...)
 	outputText := string(output)
 
-	if !strings.Contains(outputText, `"type":"message_delta"`) {
-		t.Fatalf("expected message_delta in output:\n%s", outputText)
+	if strings.Contains(outputText, `"stop_reason":"refusal"`) {
+		t.Fatalf("unexpected refusal stop_reason in output:\n%s", outputText)
 	}
-	if !strings.Contains(outputText, `"type":"message_stop"`) {
-		t.Fatalf("expected message_stop in output:\n%s", outputText)
+	if strings.Contains(outputText, `"type":"message_delta"`) {
+		t.Fatalf("unexpected message_delta in output:\n%s", outputText)
+	}
+	if strings.Contains(outputText, `"type":"message_stop"`) {
+		t.Fatalf("unexpected message_stop in output:\n%s", outputText)
+	}
+	if !strings.Contains(outputText, "event: error\n") {
+		t.Fatalf("expected SSE error event in output:\n%s", outputText)
 	}
 
-	var foundDelta bool
+	var foundError bool
 	for _, line := range strings.Split(outputText, "\n") {
-		if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"type":"message_delta"`) {
-			foundDelta = true
-			deltaJSON := ojson.Parse(strings.TrimPrefix(line, "data: "))
-			if got := deltaJSON.Get("delta.stop_reason").String(); got != "refusal" {
-				t.Fatalf("stop_reason = %q, want refusal. Payload: %s", got, line)
+		if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"type":"error"`) {
+			foundError = true
+			errJSON := ojson.Parse(strings.TrimPrefix(line, "data: "))
+			if got := errJSON.Get("error.type").String(); got != "api_error" {
+				t.Fatalf("error.type = %q, want api_error. Payload: %s", got, line)
+			}
+			if !strings.Contains(errJSON.Get("error.message").String(), "MALFORMED_FUNCTION_CALL") {
+				t.Fatalf("error.message = %q, want mention of MALFORMED_FUNCTION_CALL. Payload: %s", errJSON.Get("error.message").String(), line)
 			}
 		}
 	}
-	if !foundDelta {
-		t.Fatalf("failed to find message_delta in output:\n%s", outputText)
+	if !foundError {
+		t.Fatalf("failed to find error event data in output:\n%s", outputText)
 	}
 }
 
-func TestConvertAntigravityResponseToClaudeNonStream_SafetyAndMalformedFunctionCallRefusal(t *testing.T) {
+func TestConvertAntigravityResponseToClaudeNonStream_SafetyAndOtherFinishReasonMapping(t *testing.T) {
 	requestJSON := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
 	testCases := []struct {
 		finishReason string
 		wantReason   string
 	}{
 		{finishReason: "SAFETY", wantReason: "refusal"},
-		{finishReason: "MALFORMED_FUNCTION_CALL", wantReason: "refusal"},
 		{finishReason: "RECITATION", wantReason: "refusal"},
 		{finishReason: "PROHIBITED_CONTENT", wantReason: "refusal"},
 		{finishReason: "SPII", wantReason: "refusal"},

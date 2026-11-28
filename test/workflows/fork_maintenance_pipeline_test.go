@@ -101,20 +101,63 @@ func TestForkMaintenancePipeline(t *testing.T) {
 			t.Fatal("release PR must stay ready, not return to draft")
 		}
 
-		_, mergeStep := findStep(t, release, "draft-release-pr", func(step *yaml.Node) bool {
+		_, checkout := findStep(t, release, "draft-release-pr", func(step *yaml.Node) bool {
+			return strings.Contains(scalarValue(step, "uses"), "actions/checkout@")
+		})
+		checkoutWith := requireChild(t, checkout, "with")
+		if got := requireScalar(t, checkoutWith, "token"); got != "${{ secrets.FORK_SYNC_TOKEN || github.token }}" {
+			t.Fatalf("checkout token = %q, want FORK_SYNC_TOKEN fallback to github.token", got)
+		}
+
+		_, buildBranch := findStep(t, release, "draft-release-pr", func(step *yaml.Node) bool {
+			return scalarValue(step, "id") == "build_branch"
+		})
+		buildRun := requireScalar(t, buildBranch, "run")
+		if !strings.Contains(buildRun, `echo "head_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"`) {
+			t.Fatalf("build_branch must record the pushed HEAD SHA:\n%s", buildRun)
+		}
+
+		waitIdx, waitStep := findStep(t, release, "draft-release-pr", func(step *yaml.Node) bool {
+			return scalarValue(step, "id") == "wait_pr_ci"
+		})
+		waitEnv := requireChild(t, waitStep, "env")
+		if got := requireScalar(t, waitEnv, "EXPECTED_HEAD_SHA"); got != "${{ steps.build_branch.outputs.head_sha }}" {
+			t.Fatalf("wait EXPECTED_HEAD_SHA = %q", got)
+		}
+		if got := requireScalar(t, waitEnv, "GH_TOKEN"); got != "${{ secrets.FORK_SYNC_TOKEN || github.token }}" {
+			t.Fatalf("wait GH_TOKEN = %q", got)
+		}
+		if got := requireScalar(t, waitEnv, "FORK_SYNC_TOKEN"); got != "${{ secrets.FORK_SYNC_TOKEN }}" {
+			t.Fatalf("wait FORK_SYNC_TOKEN = %q", got)
+		}
+		if got := strings.TrimSpace(requireScalar(t, waitStep, "run")); got != "python3 .github/scripts/wait-release-pr-ci.py" {
+			t.Fatalf("wait run = %q, want python skip-job gate", got)
+		}
+
+		mergeIdx, mergeStep := findStep(t, release, "draft-release-pr", func(step *yaml.Node) bool {
 			return scalarValue(step, "id") == "merge_release_pr"
 		})
+		if waitIdx >= mergeIdx {
+			t.Fatalf("wait_pr_ci index %d must run before merge_release_pr index %d", waitIdx, mergeIdx)
+		}
 		mergeEnv := requireChild(t, mergeStep, "env")
 		if got := requireScalar(t, mergeEnv, "FORK_SYNC_TOKEN"); got != "${{ secrets.FORK_SYNC_TOKEN }}" {
 			t.Fatalf("merge FORK_SYNC_TOKEN env = %q", got)
 		}
 		mergeRun := requireScalar(t, mergeStep, "run")
+		if got := requireScalar(t, mergeEnv, "EXPECTED_HEAD_SHA"); got != "${{ steps.build_branch.outputs.head_sha }}" {
+			t.Fatalf("merge EXPECTED_HEAD_SHA = %q", got)
+		}
 		for _, want := range []string{
 			"gh pr ready",
 			"gh pr merge",
 			"--merge",
+			"--match-head-commit",
 			"gh workflow run fork-tag.yml",
 			`if [ -z "${FORK_SYNC_TOKEN}" ]`,
+			`"${head_ref}" != "${RELEASE_BRANCH}"`,
+			`"${pr_state}" != "OPEN"`,
+			`"${pr_draft}" != "false"`,
 		} {
 			if !strings.Contains(mergeRun, want) {
 				t.Fatalf("merge step missing %q:\n%s", want, mergeRun)
