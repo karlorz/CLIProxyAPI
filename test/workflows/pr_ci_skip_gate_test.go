@@ -30,6 +30,12 @@ func TestWaitReleasePRCIScriptIdentities(t *testing.T) {
 		"POST",
 		"/approve",
 		"is_trusted_waiting_run",
+		".github/workflows/pr-test-build.yml",
+		".github/workflows/pr-path-guard.yml",
+		`TRUSTED_HEAD_BRANCH = "bot/release-pr"`,
+		"TrustedRunApprover",
+		"approval already denied",
+		"approval denied for trusted run",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("wait-release-pr-ci.py missing %q", want)
@@ -193,10 +199,12 @@ func TestIsTrustedWaitingRun(t *testing.T) {
 		"spec.loader.exec_module(mod)\n" +
 		"print('1' if mod.is_trusted_waiting_run(json.loads(sys.argv[2]), sys.argv[3]) else '0')"
 	sha := "39188f2efb7dc76ce37e80ae741366716d63c770"
-	trusted := `{"name":"pr-test-build","head_sha":"` + sha + `","event":"pull_request","conclusion":"action_required","id":1}`
-	wrongName := `{"name":"release-pr","head_sha":"` + sha + `","event":"pull_request","conclusion":"action_required","id":1}`
-	wrongSHA := `{"name":"pr-test-build","head_sha":"deadbeef","event":"pull_request","conclusion":"action_required","id":1}`
-	notWaiting := `{"name":"pr-test-build","head_sha":"` + sha + `","event":"pull_request","conclusion":"failure","id":1}`
+	trusted := `{"name":"pr-test-build","path":".github/workflows/pr-test-build.yml","head_branch":"bot/release-pr","head_sha":"` + sha + `","event":"pull_request","conclusion":"action_required","id":1}`
+	wrongName := `{"name":"release-pr","path":".github/workflows/release-pr.yml","head_branch":"bot/release-pr","head_sha":"` + sha + `","event":"pull_request","conclusion":"action_required","id":1}`
+	wrongPath := `{"name":"pr-test-build","path":".github/workflows/release-pr.yml","head_branch":"bot/release-pr","head_sha":"` + sha + `","event":"pull_request","conclusion":"action_required","id":1}`
+	wrongBranch := `{"name":"pr-test-build","path":".github/workflows/pr-test-build.yml","head_branch":"main","head_sha":"` + sha + `","event":"pull_request","conclusion":"action_required","id":1}`
+	wrongSHA := `{"name":"pr-test-build","path":".github/workflows/pr-test-build.yml","head_branch":"bot/release-pr","head_sha":"deadbeef","event":"pull_request","conclusion":"action_required","id":1}`
+	notWaiting := `{"name":"pr-test-build","path":".github/workflows/pr-test-build.yml","head_branch":"bot/release-pr","head_sha":"` + sha + `","event":"pull_request","conclusion":"failure","id":1}`
 	cases := []struct {
 		name string
 		run  string
@@ -204,6 +212,8 @@ func TestIsTrustedWaitingRun(t *testing.T) {
 	}{
 		{"trusted_action_required", trusted, "1"},
 		{"rejects_other_workflow", wrongName, "0"},
+		{"rejects_other_path", wrongPath, "0"},
+		{"rejects_other_head_branch", wrongBranch, "0"},
 		{"rejects_other_sha", wrongSHA, "0"},
 		{"rejects_non_waiting_conclusion", notWaiting, "0"},
 	}
@@ -218,6 +228,56 @@ func TestIsTrustedWaitingRun(t *testing.T) {
 				t.Fatalf("is_trusted_waiting_run() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTrustedRunApproverOnceAndDenied(t *testing.T) {
+	python, errLook := exec.LookPath("python3")
+	if errLook != nil {
+		t.Skip("python3 is required to execute the production skip-job gate")
+	}
+	script := waitReleasePRCIScriptPath(t)
+	prog := "import importlib.util, json, subprocess, sys\n" +
+		"spec = importlib.util.spec_from_file_location('wait_release_pr_ci', sys.argv[1])\n" +
+		"mod = importlib.util.module_from_spec(spec)\n" +
+		"spec.loader.exec_module(mod)\n" +
+		"sha = sys.argv[2]\n" +
+		"run = json.loads(sys.argv[3])\n" +
+		"calls = []\n" +
+		"def ok(*args, **kwargs):\n" +
+		"    calls.append(args)\n" +
+		"mod.subprocess.check_call = ok\n" +
+		"approver = mod.TrustedRunApprover()\n" +
+		"approver.approve('karlorz/CLIProxyAPI', sha, run)\n" +
+		"approver.approve('karlorz/CLIProxyAPI', sha, run)\n" +
+		"print(len(calls))\n" +
+		"def deny(*args, **kwargs):\n" +
+		"    raise subprocess.CalledProcessError(1, args)\n" +
+		"mod.subprocess.check_call = deny\n" +
+		"denied = mod.TrustedRunApprover()\n" +
+		"try:\n" +
+		"    denied.approve('karlorz/CLIProxyAPI', sha, run)\n" +
+		"except SystemExit as err:\n" +
+		"    first = str(err)\n" +
+		"else:\n" +
+		"    raise SystemExit('expected denied SystemExit')\n" +
+		"try:\n" +
+		"    denied.approve('karlorz/CLIProxyAPI', sha, run)\n" +
+		"except SystemExit as err:\n" +
+		"    second = str(err)\n" +
+		"else:\n" +
+		"    raise SystemExit('expected second denied SystemExit')\n" +
+		"print('denied-once' if 'already denied' in second else second)\n"
+	sha := "39188f2efb7dc76ce37e80ae741366716d63c770"
+	run := `{"name":"pr-test-build","path":".github/workflows/pr-test-build.yml","head_branch":"bot/release-pr","head_sha":"` + sha + `","event":"pull_request","conclusion":"action_required","id":99}`
+	cmd := exec.Command(python, "-c", prog, script, sha, run)
+	out, errRun := cmd.CombinedOutput()
+	if errRun != nil {
+		t.Fatalf("python TrustedRunApprover: %v\n%s", errRun, out)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) < 2 || lines[len(lines)-2] != "1" || lines[len(lines)-1] != "denied-once" {
+		t.Fatalf("TrustedRunApprover output = %q, want trailing 1 then denied-once", string(out))
 	}
 }
 
