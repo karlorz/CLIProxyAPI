@@ -123,6 +123,7 @@ cpa_kr01_on_allowlisted_host() {
 }
 
 cpa_kr01_require_allowlisted_host() {
+  cpa_kr01_require_nonempty CPA_KR01_PIN_MACHINE_ID "${CPA_KR01_PIN_MACHINE_ID:-}"
   cpa_kr01_on_allowlisted_host || cpa_kr01_die "host is not the allowlisted kr01 (machine-id/arch/os mismatch); mutations are refused"
 }
 
@@ -627,35 +628,54 @@ cpa_kr01_write_text() {
   chmod "$mode" "$path" || return 1
 }
 
+cpa_kr01_require_nonempty() {
+  local name="$1"
+  local value="${2-}"
+  [[ -n "$value" ]] || cpa_kr01_die "$name is required and must be nonempty"
+}
+
 cpa_kr01_require_ss() {
   command -v ss >/dev/null 2>&1 || cpa_kr01_die "ss is required for bind/PID proofs"
 }
 
 cpa_kr01_ss_parse_exact() {
   local host="$1" port="$2"
-  python3 - "$host" "$port" <<'PY'
-import sys
+  python3 -c 'import sys
 host, port = sys.argv[1], sys.argv[2]
-text = sys.stdin.read()
-want = host + ":" + port
 matched = []
 wrong = []
-for line in text.splitlines():
-    for field in line.split():
-        if field.count(":") != 1:
-            continue
-        addr, p = field.split(":", 1)
-        if p != port:
-            continue
-        if addr == host:
-            matched.append(line)
-        else:
-            wrong.append(line)
+for line in sys.stdin.read().splitlines():
+    fields = line.split()
+    # ss -lptn: State Recv-Q Send-Q Local-Address:Port Peer-Address:Port Process
+    if len(fields) < 4 or fields[0] != "LISTEN":
+        continue
+    addr, sep, got_port = fields[3].rpartition(":")
+    if not sep or got_port != port:
+        continue
+    if addr == host:
+        matched.append(line)
+    else:
+        wrong.append(fields[3])
 if wrong:
-    raise SystemExit("port bound off " + host)
+    raise SystemExit("port " + port + " bound off " + host + ": " + ", ".join(sorted(set(wrong))))
 for line in matched:
     print(line)
-PY
+' "$host" "$port"
+}
+
+cpa_kr01_ss_pids_match_mainpid() {
+  local lines="$1" expected_pid="$2"
+  python3 -c 'import re, sys
+lines, expected = sys.argv[1], sys.argv[2]
+if not expected.isdigit() or int(expected) <= 0:
+    raise SystemExit("main pid is not a positive integer: " + expected)
+pids = set()
+for line in lines.splitlines():
+    pids.update(int(value) for value in re.findall(r"\bpid=(\d+)\b", line))
+if pids != {int(expected)}:
+    found = ",".join(str(pid) for pid in sorted(pids)) or "none"
+    raise SystemExit("listener pids " + found + " != main pid " + expected)
+' "$lines" "$expected_pid"
 }
 
 cpa_kr01_healthz() {
@@ -786,7 +806,10 @@ WorkingDirectory=$CPA_KR01_CANARY_DIR
 Environment=HOME=$CPA_KR01_CANARY_DIR
 Environment=XDG_CONFIG_HOME=$CPA_KR01_CANARY_DIR/.config
 Environment=XDG_DATA_HOME=$CPA_KR01_CANARY_DIR/.local/share
-UnsetEnvironment=GITHUB_TOKEN PGSTORE_URL GITSTORE_URL OBJECTSTORE_URL
+UnsetEnvironment=GITHUB_TOKEN HOME_JWT home_jwt DEPLOY
+UnsetEnvironment=PGSTORE_DSN pgstore_dsn PGSTORE_SCHEMA pgstore_schema PGSTORE_LOCAL_PATH pgstore_local_path
+UnsetEnvironment=GITSTORE_GIT_URL gitstore_git_url GITSTORE_GIT_USERNAME gitstore_git_username GITSTORE_GIT_TOKEN gitstore_git_token GITSTORE_LOCAL_PATH gitstore_local_path GITSTORE_GIT_BRANCH gitstore_git_branch
+UnsetEnvironment=OBJECTSTORE_ENDPOINT objectstore_endpoint OBJECTSTORE_ACCESS_KEY objectstore_access_key OBJECTSTORE_SECRET_KEY objectstore_secret_key OBJECTSTORE_BUCKET objectstore_bucket OBJECTSTORE_LOCAL_PATH objectstore_local_path
 PrivateTmp=true
 ExecStart=$(cpa_kr01_expected_canary_exec)
 Restart=no
@@ -838,109 +861,27 @@ PY
 
 cpa_kr01_wait_ready() {
   local host="$1" port="$2" unit="$3" expected_bin="$4"
+  local i pid lines n
   cpa_kr01_require_ss
-  python3 - "$host" "$port" "$unit" "$expected_bin" "${CPA_KR01_READY_TRIES}" "${CPA_KR01_READY_DELAY_MS}" <<'PY'
-import json, os, re, shutil, subprocess, sys, time, urllib.request
-host, port, unit, expected_bin, tries, delay_ms = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
-url = f"http://{host}:{port}/healthz"
-ss = shutil.which("ss")
-systemctl = shutil.which("systemctl")
-if not ss:
-    raise SystemExit("ss is required")
-if not systemctl:
-    raise SystemExit("systemctl is required")
-want_exe = os.path.realpath(expected_bin)
-
-def parse_exact(ssout):
-    matched, wrong = [], []
-    for line in ssout.splitlines():
-        for field in line.split():
-            if field.count(":") != 1:
-                continue
-            addr, p = field.split(":", 1)
-            if p != port:
-                continue
-            if addr == host:
-                matched.append(line)
-            else:
-                wrong.append(line)
-    return matched, wrong
-
-def mainpid():
-    try:
-        out = subprocess.check_output(
-            [systemctl, "--user", "show", unit, "-p", "MainPID", "--value"],
-            text=True, timeout=5,
-        ).strip()
-    except Exception:
-        return None
-    return out if out.isdigit() and out != "0" else None
-
-def exe_of(pid):
-    link = os.readlink(f"/proc/{pid}/exe")
-    return os.path.realpath(link.split("\x00")[0].replace(" (deleted)", ""))
-
-last = "not-ready"
-for _ in range(tries):
-    pid = mainpid()
-    if not pid:
-        last = "unit pid missing"
-        time.sleep(delay_ms / 1000)
-        continue
-    try:
-        if exe_of(pid) != want_exe:
-            last = "exe mismatch"
-            time.sleep(delay_ms / 1000)
-            continue
-    except Exception as exc:
-        last = f"exe {type(exc).__name__}"
-        time.sleep(delay_ms / 1000)
-        continue
-    try:
-        ssout = subprocess.check_output([ss, "-lptn"], text=True, timeout=5)
-    except Exception:
-        last = "ss failed"
-        time.sleep(delay_ms / 1000)
-        continue
-    try:
-        lines, extra = parse_exact(ssout)
-    except Exception as exc:
-        last = str(exc)
-        time.sleep(delay_ms / 1000)
-        continue
-    if extra:
-        last = "wrong bind"
-        time.sleep(delay_ms / 1000)
-        continue
-    if len(lines) != 1:
-        last = "listener count"
-        time.sleep(delay_ms / 1000)
-        continue
-    pids = re.findall(r"pid=(\d+)", lines[0])
-    if pids != [pid]:
-        last = "pid mismatch"
-        time.sleep(delay_ms / 1000)
-        continue
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url), timeout=2) as resp:
-            body = resp.read()
-            if resp.status != 200:
-                last = f"http {resp.status}"
-                time.sleep(delay_ms / 1000)
-                continue
-            data = json.loads(body.decode())
-            if data.get("status") != "ok":
-                last = "health body"
-                time.sleep(delay_ms / 1000)
-                continue
-    except Exception as exc:
-        last = type(exc).__name__
-        time.sleep(delay_ms / 1000)
-        continue
-    print(f"ready host={host} port={port} pid={pid} exe={want_exe}")
-    sys.exit(0)
-raise SystemExit(f"readiness failed: {last}")
-PY
+  command -v systemctl >/dev/null 2>&1 || return 1
+  i=0
+  while [[ "$i" -lt "$CPA_KR01_READY_TRIES" ]]; do
+    pid="$(cpa_kr01_unit_mainpid "$unit")"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && (( 10#$pid > 0 )) \
+      && cpa_kr01_pid_exe_matches "$pid" "$expected_bin" >/dev/null 2>&1 \
+      && lines="$(ss -lptn | cpa_kr01_ss_parse_exact "$host" "$port")" \
+      && n="$(printf '%s\n' "$lines" | sed '/^$/d' | wc -l | tr -d ' ')" \
+      && [[ "$n" == "1" ]] \
+      && cpa_kr01_ss_pids_match_mainpid "$lines" "$pid" \
+      && cpa_kr01_healthz "http://${host}:${port}/healthz" >/dev/null 2>&1; then
+      echo "ready host=${host} port=${port} pid=${pid}"
+      return 0
+    fi
+    python3 -c 'import sys,time; time.sleep(int(sys.argv[1])/1000)' "$CPA_KR01_READY_DELAY_MS"
+    i=$((i + 1))
+  done
+  echo "ERROR: readiness failed for ${host}:${port} unit ${unit}" >&2
+  return 1
 }
 
 cpa_kr01_canary_unit_is_ours() {
@@ -1017,33 +958,21 @@ cpa_kr01_stop_live_verified() {
 }
 
 cpa_kr01_canary_preflight() {
+  local lines="" preflight_out="" ss_out=""
   cpa_kr01_require_ss
-  cpa_kr01_refuse_symlink "$CPA_KR01_CANARY_DIR"
-  cpa_kr01_refuse_symlink "$CPA_KR01_CANARY_BIN"
-  python3 - "$CPA_KR01_CANARY_PORT" "$CPA_KR01_CANARY_DIR" "$CPA_KR01_CANARY_OWNED_MARKER" \
+  cpa_kr01_refuse_symlink "$CPA_KR01_CANARY_DIR" || cpa_kr01_die "canary dir symlink check failed"
+  cpa_kr01_refuse_symlink "$CPA_KR01_CANARY_BIN" || cpa_kr01_die "canary binary symlink check failed"
+  if ! ss_out="$(ss -lptn)"; then
+    cpa_kr01_die "ss -lptn failed during canary preflight"
+  fi
+  if ! lines="$(printf '%s\n' "$ss_out" | cpa_kr01_ss_parse_exact "127.0.0.1" "$CPA_KR01_CANARY_PORT")"; then
+    cpa_kr01_die "canary port bound off 127.0.0.1"
+  fi
+  if ! preflight_out="$(python3 - "$CPA_KR01_CANARY_DIR" "$CPA_KR01_CANARY_OWNED_MARKER" \
     "$CPA_KR01_CANARY_UNIT_PATH" "$(cpa_kr01_expected_canary_exec)" <<'PY'
-import os, shutil, subprocess, sys
+import os, sys
 from pathlib import Path
-port, canary_dir, marker, unit_path, expected_exec = sys.argv[1:6]
-ss = shutil.which("ss")
-if not ss:
-    raise SystemExit("ss is required")
-out = subprocess.check_output([ss, "-lptn"], text=True, timeout=5)
-matched, wrong = [], []
-for line in out.splitlines():
-    for field in line.split():
-        if field.count(":") != 1:
-            continue
-        addr, p = field.split(":", 1)
-        if p != port:
-            continue
-        if addr == "127.0.0.1":
-            matched.append(line)
-        else:
-            wrong.append(line)
-if wrong:
-    raise SystemExit("canary port bound off 127.0.0.1")
-unit_ours = False
+canary_dir, marker, unit_path, expected_exec = sys.argv[1:5]
 if os.path.islink(canary_dir):
     raise SystemExit("canary dir is a symlink")
 if os.path.lexists(unit_path) and os.path.islink(unit_path):
@@ -1052,14 +981,11 @@ if os.path.isfile(unit_path):
     text = Path(unit_path).read_text()
     if f"ExecStart={expected_exec}" not in text:
         raise SystemExit("existing canary unit ExecStart is not this tooling")
-    unit_ours = True
     print("unit-ours")
 elif os.path.lexists(unit_path):
     raise SystemExit("existing unknown canary unit path")
 else:
     print("unit-absent")
-if matched and not unit_ours:
-    raise SystemExit("loopback canary port occupied by unknown process")
 if os.path.isdir(canary_dir):
     if not os.path.isfile(marker):
         leftover = [name for name in os.listdir(canary_dir) if name not in (".", "..")]
@@ -1072,11 +998,19 @@ elif os.path.lexists(canary_dir):
     raise SystemExit("canary path exists and is not a directory")
 else:
     print("dir-absent")
-if matched:
-    print("port-occupied-ours")
-else:
-    print("port-free")
 PY
+  )"; then
+    cpa_kr01_die "canary preflight safety checks failed"
+  fi
+  printf '%s\n' "$preflight_out"
+  if [[ -n "$lines" ]] && ! cpa_kr01_canary_unit_is_ours; then
+    cpa_kr01_die "loopback canary port occupied by unknown process"
+  fi
+  if [[ -n "$lines" ]]; then
+    echo "port-occupied-ours"
+  else
+    echo "port-free"
+  fi
 }
 
 cpa_kr01_restore_optional() {
@@ -1148,13 +1082,9 @@ cpa_kr01_rollback_inner() {
   present_version="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("version_present")))' "${snap}/metadata.json")"
   present_variant="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("variant_present")))' "${snap}/metadata.json")"
   expect_version="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("version"); print(v or "")' "${snap}/metadata.json")"
-  if ! cpa_kr01_user_systemctl stop "$CPA_KR01_LIVE_UNIT"; then
-    local active
-    active="$(systemctl --user is-active "$CPA_KR01_LIVE_UNIT" 2>/dev/null || true)"
-    if [[ "$active" == "active" ]]; then
-      echo "ERROR: rollback could not stop live unit" >&2
-      return 1
-    fi
+  if ! cpa_kr01_stop_live_verified; then
+    echo "ERROR: rollback could not stop live unit cleanly" >&2
+    return 1
   fi
   cpa_kr01_atomic_replace "${snap}/cli-proxy-api" "$CPA_KR01_LIVE_BIN" 0755 || return 1
   cpa_kr01_restore_optional "${snap}/version.txt" "${CPA_KR01_LIVE_DIR}/version.txt" "$present_version" 0644 || return 1

@@ -1,10 +1,12 @@
 # kr01 guarded canary-then-promote (v8.1.15-0)
 
-Uncommitted. **No remote host mutation. No GitHub mutation this stage.** Parent publishes an isolated branch via API.
+Guarded tooling for the selected stable release. Production execution requires parent review, passing GitHub checks, and the private host allowlist. Development changes are reviewed in fork PR 213.
 
-## This revision
+## Listener and transaction guards
 
-Promote `if ! apply` no longer relies on bash errexit: every write/chmod/hash/start/ready/identity uses `|| return 1`. Tests include an actual `version.txt`-as-directory failure, not only `CPA_KR01_FAIL_AT`. Live stop is verified (inactive, no loopback listener) or start is attempted. `CPA_KR01_PROMOTE_GUARD` on EXIT/INT/TERM rolls back from after verified live-stop through final verification.
+The listener parser reads the local-address column and rejects IPv6, wildcard, and other off-loopback binds on the target port. Readiness requires the exact service PID and executable plus healthy HTTP. Rollback verifies stop before replacing the binary. Canary start/state-recording failures trigger owned-unit cleanup.
+
+`cpa_kr01_ss_parse_exact` uses `python3 -c` so stdin is the `ss` (or test) stream; a heredoc no longer swallows piped listen lines. `wait_ready` and `canary_preflight` go through that parser. Tests invoke `bash ops/.../cpa-kr01-release.sh` so mode `100644` is not a false pass; permission denied is an explicit fail. Parent traps remain `EXIT` cleanup, `INT` 130, `TERM` 143. Public pin still has empty `CPA_KR01_PIN_MACHINE_ID`; `cpa_kr01_require_nonempty` runs at allowlist. No local test run this stage.
 
 `ss` is required. Port match is an exact `host:port` field (`8318` does not match `83180`). Readiness checks `/proc/PID/exe` against the expected binary. Snapshot fails if live `config.yaml`, user unit, or plugin-store drop-in is missing. `canary-ok` freezes the live-at-canary **content** sha256. Rollback compares snapshot binary sha to metadata **before** stopping live. Unknown loopback occupants and unknown units are refused; only an owned canary unit is stopped, and a failed canary start runs owned-only cleanup.
 

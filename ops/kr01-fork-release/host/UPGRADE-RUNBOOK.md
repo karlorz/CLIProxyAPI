@@ -27,19 +27,19 @@ Tooling lives in the repo as `ops/kr01-fork-release/` and on host as `/root/clip
 # on kr01 as root, after parent review
 export CPA_KR01_EXECUTE=I_REVIEWED_AND_RELEASE_THIS_STEP
 cd /root/cliproxyapi-ops/tooling
-./cpa-kr01-release.sh canary
+bash ./cpa-kr01-release.sh canary
 # prove: curl -sS -m 5 http://127.0.0.1:8318/healthz  → {"status":"ok"}
-./cpa-kr01-release.sh promote
-./cpa-kr01-release.sh stop-canary
+bash ./cpa-kr01-release.sh promote
+bash ./cpa-kr01-release.sh stop-canary
 # optional, after review of this file:
-./cpa-kr01-release.sh install-runbook
+bash ./cpa-kr01-release.sh install-runbook
 ```
 
 Rollback (binary/version/variant only; live config stays unless an operator restores the snapshot copy by hand):
 
 ```bash
 export CPA_KR01_EXECUTE=I_REVIEWED_AND_RELEASE_THIS_STEP
-./cpa-kr01-release.sh rollback
+bash ./cpa-kr01-release.sh rollback
 ```
 
 Snapshots are under `/root/cliproxyapi-ops/rollbacks/` (outside the installer 2-version cleanup window).
@@ -59,7 +59,7 @@ curl -sS -m 5 http://127.0.0.1:8317/healthz
 test "$(systemctl is-active cliproxyapi.service)" != active
 ```
 
-Authenticated `/v1/models` is off unless `CPA_KR01_CHECK_MODELS=1` is set after parent approval. Do not send generation requests.
+Authenticated `/v1/models` requests require a separately reviewed implementation and owner approval. The current tooling refuses them even when `CPA_KR01_CHECK_MODELS=1` is supplied. Health and version checks send no generation requests.
 
 ## Linger
 

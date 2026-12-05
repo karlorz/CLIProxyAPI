@@ -11,7 +11,15 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; FAILS=$((FAILS + 1)); }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/cpa-kr01-test.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+READY_SERVER_JOB=""
+cleanup_tmp() {
+  if [[ -n "${READY_SERVER_JOB:-}" ]]; then
+    kill "$READY_SERVER_JOB" 2>/dev/null || true
+    wait "$READY_SERVER_JOB" 2>/dev/null || true
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup_tmp EXIT
 
 export CPA_KR01_ROOT="$TMP/root"
 export HOME="$TMP/home"
@@ -73,6 +81,12 @@ hdr[6] = 1
 hdr[18:20] = machine.to_bytes(2, "little")
 open(path, "wb").write(hdr)
 PY
+}
+
+write_elf_marked() {
+  local path="$1" machine="$2" marker="$3"
+  write_elf "$path" "$machine"
+  printf '%s\n' "$marker" >>"$path"
 }
 
 aarch="$TMP/aarch"
@@ -220,10 +234,12 @@ else
 fi
 cpa_kr01_unlock
 
-if "${ROOT}/cpa-kr01-release.sh" upgrade >/tmp/cpa-upgrade.out 2>/tmp/cpa-upgrade.err; then
+if bash "${ROOT}/cpa-kr01-release.sh" upgrade >/tmp/cpa-upgrade.out 2>/tmp/cpa-upgrade.err; then
   fail "upgrade command refused"
 else
-  if grep -q 'cliproxyapi-installer' /tmp/cpa-upgrade.err; then
+  if grep -qi 'permission denied' /tmp/cpa-upgrade.err; then
+    fail "upgrade command permission denied"
+  elif grep -q 'cliproxyapi-installer' /tmp/cpa-upgrade.err; then
     pass "upgrade command refused"
   else
     fail "upgrade command message"
@@ -231,10 +247,16 @@ else
 fi
 rm -f /tmp/cpa-upgrade.out /tmp/cpa-upgrade.err
 
-if "${ROOT}/cpa-kr01-release.sh" canary >/tmp/cpa-canary.out 2>/tmp/cpa-canary.err; then
+if bash "${ROOT}/cpa-kr01-release.sh" canary >/tmp/cpa-canary.out 2>/tmp/cpa-canary.err; then
   fail "canary without token refused"
 else
-  pass "canary without token refused"
+  if grep -qi 'permission denied' /tmp/cpa-canary.err; then
+    fail "canary without token permission denied"
+  elif grep -q 'CPA_KR01_EXECUTE' /tmp/cpa-canary.err; then
+    pass "canary without token refused"
+  else
+    fail "canary without token refused"
+  fi
 fi
 rm -f /tmp/cpa-canary.out /tmp/cpa-canary.err
 
@@ -343,18 +365,54 @@ rmdir "$CPA_KR01_LIVE_DIR/version.txt" 2>/dev/null || rm -rf "$CPA_KR01_LIVE_DIR
 printf '8.1.12-0\n' >"$CPA_KR01_LIVE_DIR/version.txt"
 
 ss_in="$TMP/ss.txt"
+ss_parse() { cpa_kr01_ss_parse_exact "127.0.0.1" "8318"; }
+ss_expect_output() {
+  local label="$1" needle="$2" out=""
+  if out="$(ss_parse <"$ss_in" 2>/dev/null)" && [[ "$out" == *"$needle"* ]]; then
+    pass "$label"
+  else
+    fail "$label [out=$out]"
+  fi
+}
+ss_expect_empty() {
+  local label="$1" out=""
+  if out="$(ss_parse <"$ss_in" 2>/dev/null)"; then
+    if [[ -z "$out" ]]; then
+      pass "$label"
+    else
+      fail "$label [out=$out]"
+    fi
+  else
+    fail "$label [parser rejected]"
+  fi
+}
+ss_expect_reject() {
+  local label="$1"
+  if ss_parse <"$ss_in" >/dev/null 2>&1; then
+    fail "$label"
+  else
+    pass "$label"
+  fi
+}
+
 printf '%s\n' 'LISTEN 0 4096 127.0.0.1:83180 0.0.0.0:* users:(("x",pid=1,fd=1))' >"$ss_in"
-if cpa_kr01_ss_parse_exact "127.0.0.1" "8318" <"$ss_in" | grep -q .; then
-  fail "exact port 8318 does not match 83180"
-else
-  pass "exact port 8318 does not match 83180"
-fi
+ss_expect_empty "exact port 8318 does not match 83180"
+printf '%s\n' 'LISTEN 0 4096 [::]:83180 [::]:* users:(("x",pid=1,fd=1))' >"$ss_in"
+ss_expect_empty "exact port 8318 does not match IPv6 83180"
 printf '%s\n' 'LISTEN 0 4096 127.0.0.1:8318 0.0.0.0:* users:(("x",pid=1,fd=1))' >"$ss_in"
-if cpa_kr01_ss_parse_exact "127.0.0.1" "8318" <"$ss_in" | grep -q '127.0.0.1:8318'; then
-  pass "exact port 8318 matches"
-else
-  fail "exact port 8318 matches"
-fi
+ss_expect_output "exact port 8318 matches" '127.0.0.1:8318'
+printf '%s\n' 'LISTEN 0 4096 10.1.2.3:9999 127.0.0.1:8318 users:(("x",pid=1,fd=1))' >"$ss_in"
+ss_expect_empty "peer-address port is not a local bind match"
+
+for bind in '0.0.0.0:8318' '*:8318' '[::]:8318' ':::8318' '[::1]:8318' '127.0.0.2:8318'; do
+  printf 'LISTEN 0 4096 %s 0.0.0.0:* users:(("x",pid=1,fd=1))\n' "$bind" >"$ss_in"
+  ss_expect_reject "reject off-loopback bind $bind"
+done
+
+printf '%s\n' \
+  'LISTEN 0 4096 127.0.0.1:8318 0.0.0.0:* users:(("x",pid=1,fd=1))' \
+  'LISTEN 0 4096 [::]:8318 [::]:* users:(("x",pid=2,fd=2))' >"$ss_in"
+ss_expect_reject "wildcard bind rejected even when loopback bind present"
 
 snapdir="$TMP/rollback-mismatch"
 mkdir -p "$snapdir" "$CPA_KR01_STATE_DIR"
@@ -396,6 +454,396 @@ else
   fi
 fi
 rm -f /tmp/cpa-models.out /tmp/cpa-models.err
+
+# --- mocked CLI / readiness / preflight / rollback / signal (CI only) ---
+
+if grep -q "trap 'exit 130' INT" "${ROOT}/cpa-kr01-release.sh" \
+  && grep -q "trap 'exit 143' TERM" "${ROOT}/cpa-kr01-release.sh" \
+  && grep -q "trap cleanup EXIT" "${ROOT}/cpa-kr01-release.sh"; then
+  pass "CLI trap lines preserved"
+else
+  fail "CLI trap lines preserved"
+fi
+
+sigdir="$TMP/sig"
+mkdir -p "$sigdir"
+if bash -c 'cleanup(){ printf "cleaned\n" >"$0"; }; trap cleanup EXIT; trap "exit 130" INT; kill -INT $$' "$sigdir/int.out"; then
+  fail "INT trap exit 130"
+else
+  code=$?
+  if [[ "$code" -eq 130 && -f "$sigdir/int.out" && "$(cat "$sigdir/int.out")" == "cleaned" ]]; then
+    pass "INT trap exit 130 with cleanup evidence"
+  else
+    fail "INT trap exit 130 with cleanup evidence [code=$code]"
+  fi
+fi
+if bash -c 'cleanup(){ printf "cleaned\n" >"$0"; }; trap cleanup EXIT; trap "exit 143" TERM; kill -TERM $$' "$sigdir/term.out"; then
+  fail "TERM trap exit 143"
+else
+  code=$?
+  if [[ "$code" -eq 143 && -f "$sigdir/term.out" && "$(cat "$sigdir/term.out")" == "cleaned" ]]; then
+    pass "TERM trap exit 143 with cleanup evidence"
+  else
+    fail "TERM trap exit 143 with cleanup evidence [code=$code]"
+  fi
+fi
+
+if CPA_KR01_EXECUTE=I_REVIEWED_AND_RELEASE_THIS_STEP bash "${ROOT}/cpa-kr01-release.sh" stop-canary >/tmp/cpa-stop.out 2>/tmp/cpa-stop.err; then
+  fail "CLI stop-canary without machine id"
+else
+  if grep -qi 'permission denied' /tmp/cpa-stop.err; then
+    fail "CLI stop-canary permission denied"
+  elif grep -q 'CPA_KR01_PIN_MACHINE_ID' /tmp/cpa-stop.err; then
+    pass "CLI stop-canary requires nonempty machine id"
+  else
+    fail "CLI stop-canary requires nonempty machine id"
+  fi
+fi
+rm -f /tmp/cpa-stop.out /tmp/cpa-stop.err
+
+if CPA_KR01_EXECUTE=I_REVIEWED_AND_RELEASE_THIS_STEP bash "${ROOT}/cpa-kr01-release.sh" rollback >/tmp/cpa-rb.out 2>/tmp/cpa-rb.err; then
+  fail "CLI rollback without machine id"
+else
+  if grep -qi 'permission denied' /tmp/cpa-rb.err; then
+    fail "CLI rollback permission denied"
+  elif grep -q 'CPA_KR01_PIN_MACHINE_ID' /tmp/cpa-rb.err; then
+    pass "CLI rollback requires nonempty machine id"
+  else
+    fail "CLI rollback requires nonempty machine id"
+  fi
+fi
+rm -f /tmp/cpa-rb.out /tmp/cpa-rb.err
+
+fake="$TMP/fakebin"
+mkdir -p "$fake"
+cpa_kr01_paths_init
+rm -rf "$CPA_KR01_CANARY_DIR"
+rm -f "$CPA_KR01_CANARY_UNIT_PATH"
+mkdir -p "$CPA_KR01_CANARY_DIR"
+cat >"$fake/ss" <<'EOF'
+#!/bin/sh
+cat <<'SS'
+LISTEN 0 4096 127.0.0.1:8318 0.0.0.0:* users:(("other",pid=9,fd=1))
+SS
+EOF
+chmod 0755 "$fake/ss"
+if ( PATH="$fake:$PATH" cpa_kr01_canary_preflight ) >"$TMP/preflight-unknown.out" 2>"$TMP/preflight-unknown.err"; then
+  fail "preflight unknown occupant via ss parse"
+else
+  if grep -q 'loopback canary port occupied by unknown process' "$TMP/preflight-unknown.err"; then
+    pass "preflight unknown occupant via ss parse"
+  else
+    fail "preflight unknown occupant via ss parse [wrong reason]"
+  fi
+fi
+cat >"$fake/ss" <<'EOF'
+#!/bin/sh
+cat <<'SS'
+LISTEN 0 4096 127.0.0.1:83180 0.0.0.0:* users:(("other",pid=9,fd=1))
+SS
+EOF
+chmod 0755 "$fake/ss"
+rm -rf "$CPA_KR01_CANARY_DIR"
+mkdir -p "$CPA_KR01_CANARY_DIR"
+if preflight_out="$(PATH="$fake:$PATH" cpa_kr01_canary_preflight 2>"$TMP/preflight-free.err")"; then
+  if [[ "$preflight_out" == *"port-free"* ]]; then
+    pass "preflight 83180 is not 8318"
+  else
+    fail "preflight 83180 is not 8318 [output=$preflight_out]"
+  fi
+else
+  fail "preflight 83180 is not 8318 [$(cat "$TMP/preflight-free.err")]"
+fi
+
+# Conditional callers must not mask safety-check failures.
+rm -rf "$CPA_KR01_CANARY_DIR"
+ln -s "$TMP/not-a-canary" "$CPA_KR01_CANARY_DIR"
+if ( if PATH="$fake:$PATH" cpa_kr01_canary_preflight >/dev/null 2>"$TMP/preflight-symlink.err"; then exit 0; else exit 1; fi ); then
+  fail "preflight propagates canary dir symlink failure in conditional context"
+else
+  if grep -q 'canary dir symlink check failed' "$TMP/preflight-symlink.err"; then
+    pass "preflight propagates canary dir symlink failure in conditional context"
+  else
+    fail "preflight propagates canary dir symlink failure in conditional context [wrong reason]"
+  fi
+fi
+rm -f "$CPA_KR01_CANARY_DIR"
+mkdir -p "$CPA_KR01_CANARY_DIR"
+printf 'leftover\n' >"$CPA_KR01_CANARY_DIR/leftover"
+if ( if PATH="$fake:$PATH" cpa_kr01_canary_preflight >/dev/null 2>"$TMP/preflight-unowned.err"; then exit 0; else exit 1; fi ); then
+  fail "preflight propagates unowned canary dir failure in conditional context"
+else
+  if grep -q 'canary dir exists without ownership marker' "$TMP/preflight-unowned.err"; then
+    pass "preflight propagates unowned canary dir failure in conditional context"
+  else
+    fail "preflight propagates unowned canary dir failure in conditional context [wrong reason]"
+  fi
+fi
+rm -rf "$CPA_KR01_CANARY_DIR"
+mkdir -p "$CPA_KR01_CANARY_DIR"
+mkdir -p "$(dirname "$CPA_KR01_CANARY_UNIT_PATH")"
+printf '[Service]\nExecStart=/bin/true\n' >"$CPA_KR01_CANARY_UNIT_PATH"
+if ( if PATH="$fake:$PATH" cpa_kr01_canary_preflight >/dev/null 2>"$TMP/preflight-unit.err"; then exit 0; else exit 1; fi ); then
+  fail "preflight propagates unknown unit failure in conditional context"
+else
+  if grep -q 'existing canary unit ExecStart is not this tooling' "$TMP/preflight-unit.err"; then
+    pass "preflight propagates unknown unit failure in conditional context"
+  else
+    fail "preflight propagates unknown unit failure in conditional context [wrong reason]"
+  fi
+fi
+rm -f "$CPA_KR01_CANARY_UNIT_PATH"
+
+cat >"$fake/ss" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 0755 "$fake/ss"
+rm -rf "$CPA_KR01_CANARY_DIR"
+mkdir -p "$CPA_KR01_CANARY_DIR"
+if ( if PATH="$fake:$PATH" cpa_kr01_canary_preflight >/dev/null 2>"$TMP/preflight-ss.err"; then exit 0; else exit 1; fi ); then
+  fail "preflight propagates ss failure in conditional context"
+else
+  if grep -q 'ss -lptn failed during canary preflight' "$TMP/preflight-ss.err"; then
+    pass "preflight propagates ss failure in conditional context"
+  else
+    fail "preflight propagates ss failure in conditional context [wrong reason]"
+  fi
+fi
+cat >"$fake/ss" <<'EOF'
+#!/bin/sh
+cat <<'SS'
+LISTEN 0 4096 127.0.0.1:83180 0.0.0.0:* users:(("other",pid=9,fd=1))
+SS
+EOF
+chmod 0755 "$fake/ss"
+
+cat >"$fake/systemctl" <<'EOF'
+#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    start)
+      if [ -n "${CPA_KR01_TEST_START_FAIL:-}" ] && [ -f "${CPA_KR01_TEST_START_FAIL}" ]; then
+        exit 1
+      fi
+      exit 0
+      ;;
+    stop)
+      if [ -n "${CPA_KR01_TEST_STOP_FAIL:-}" ] && [ -f "${CPA_KR01_TEST_STOP_FAIL}" ]; then
+        exit 1
+      fi
+      exit 0
+      ;;
+    show)
+      if [ -n "${CPA_KR01_TEST_MAINPID:-}" ]; then
+        echo "$CPA_KR01_TEST_MAINPID"
+      else
+        echo 0
+      fi
+      exit 0
+      ;;
+    is-active) echo "${CPA_KR01_TEST_ACTIVE:-inactive}"; exit 0 ;;
+    is-enabled) echo disabled; exit 0 ;;
+    disable|daemon-reload) exit 0 ;;
+  esac
+done
+exit 0
+EOF
+chmod 0755 "$fake/systemctl"
+cpa_kr01_paths_init
+mkdir -p "$CPA_KR01_CANARY_DIR" "$CPA_KR01_LIVE_DIR" "$CPA_KR01_STATE_DIR"
+write_elf "$CPA_KR01_CANARY_BIN" 183
+write_elf "$CPA_KR01_LIVE_BIN" 183
+printf '8.1.12-0\n' >"$CPA_KR01_LIVE_DIR/version.txt"
+printf 'default\n' >"$CPA_KR01_LIVE_DIR/asset-variant.txt"
+touch "$TMP/start-fail"
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_START_FAIL="$TMP/start-fail" cpa_kr01_promote_apply ) >/dev/null 2>&1; then
+  fail "CLI-path start fail via mocked systemctl"
+else
+  pass "CLI-path start fail via mocked systemctl"
+fi
+rm -f "$TMP/start-fail"
+
+# Positive readiness: real HTTP server, real PID, fake ss/systemctl wiring.
+ready_state="$TMP/ready.state"
+python3 - "$ready_state" <<'PY' &
+import os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+with open(sys.argv[1], "w") as f:
+    f.write(str(server.server_port) + "\n" + str(os.getpid()) + "\n")
+server.serve_forever()
+PY
+READY_SERVER_JOB=$!
+ready_port=""
+ready_pid=""
+for _ in {1..100}; do
+  if [[ -s "$ready_state" ]]; then
+    ready_port="$(sed -n '1p' "$ready_state")"
+    ready_pid="$(sed -n '2p' "$ready_state")"
+    [[ -n "$ready_port" && -n "$ready_pid" ]] && break
+  fi
+  sleep 0.05
+done
+if [[ -z "$ready_port" || -z "$ready_pid" ]]; then
+  fail "readiness mock HTTP server start"
+else
+  ready_exe="$(python3 -c 'import os; print(os.path.realpath("/proc/self/exe"))')"
+  cat >"$fake/ss" <<EOF
+#!/bin/sh
+cat <<'SS'
+LISTEN 0 4096 127.0.0.1:${ready_port} 0.0.0.0:* users:(("python3",pid=${ready_pid},fd=3))
+SS
+EOF
+  chmod 0755 "$fake/ss"
+  if ready_out="$(PATH="$fake:$PATH" CPA_KR01_TEST_MAINPID="$ready_pid" CPA_KR01_READY_TRIES=3 CPA_KR01_READY_DELAY_MS=1 cpa_kr01_wait_ready "127.0.0.1" "$ready_port" "$CPA_KR01_LIVE_UNIT" "$ready_exe")"; then
+    if [[ "$ready_out" == *"pid=${ready_pid}"* ]]; then
+      pass "wait_ready positive with exact listener pid"
+    else
+      fail "wait_ready positive output [$ready_out]"
+    fi
+  else
+    fail "wait_ready positive with exact listener pid"
+  fi
+
+  cat >"$fake/ss" <<EOF
+#!/bin/sh
+cat <<'SS'
+LISTEN 0 4096 127.0.0.1:${ready_port} 0.0.0.0:* users:(("python3",pid=${ready_pid}0,fd=3))
+SS
+EOF
+  chmod 0755 "$fake/ss"
+  if ( PATH="$fake:$PATH" CPA_KR01_TEST_MAINPID="$ready_pid" CPA_KR01_READY_TRIES=1 CPA_KR01_READY_DELAY_MS=1 cpa_kr01_wait_ready "127.0.0.1" "$ready_port" "$CPA_KR01_LIVE_UNIT" "$ready_exe" ) >/dev/null 2>&1; then
+    fail "wait_ready rejects pid prefix with present MainPID"
+  else
+    pass "wait_ready rejects pid prefix with present MainPID"
+  fi
+
+  cat >"$fake/ss" <<EOF
+#!/bin/sh
+cat <<'SS'
+LISTEN 0 4096 127.0.0.1:${ready_port} 0.0.0.0:* users:(("python3",pid=${ready_pid},fd=3),("other",pid=$((ready_pid + 1)),fd=4))
+SS
+EOF
+  chmod 0755 "$fake/ss"
+  if ( PATH="$fake:$PATH" CPA_KR01_TEST_MAINPID="$ready_pid" CPA_KR01_READY_TRIES=1 CPA_KR01_READY_DELAY_MS=1 cpa_kr01_wait_ready "127.0.0.1" "$ready_port" "$CPA_KR01_LIVE_UNIT" "$ready_exe" ) >/dev/null 2>&1; then
+    fail "wait_ready rejects a second listener pid"
+  else
+    pass "wait_ready rejects a second listener pid"
+  fi
+
+  kill "$READY_SERVER_JOB" 2>/dev/null || true
+  wait "$READY_SERVER_JOB" 2>/dev/null || true
+  READY_SERVER_JOB=""
+fi
+
+cat >"$fake/ss" <<'EOF'
+#!/bin/sh
+cat <<'SS'
+LISTEN 0 4096 127.0.0.1:83180 0.0.0.0:* users:(("other",pid=9,fd=1))
+SS
+EOF
+chmod 0755 "$fake/ss"
+
+write_elf_marked "$CPA_KR01_LIVE_BIN" 183 "live-before-rollback"
+pre_sha="$(cpa_kr01_sha256 "$CPA_KR01_LIVE_BIN")"
+printf '8.1.12-0\n' >"$CPA_KR01_LIVE_DIR/version.txt"
+printf 'default\n' >"$CPA_KR01_LIVE_DIR/asset-variant.txt"
+
+stop_snap="$TMP/rollback-stop-fail"
+mkdir -p "$stop_snap"
+write_elf_marked "$stop_snap/cli-proxy-api" 183 "stop-fail-snapshot"
+stop_sha="$(cpa_kr01_sha256 "$stop_snap/cli-proxy-api")"
+if [[ "$stop_sha" == "$pre_sha" ]]; then
+  fail "stop-fail snapshot bytes distinguishable from live bytes"
+else
+  pass "stop-fail snapshot bytes distinguishable from live bytes"
+fi
+printf '%s\n' "{\"binary_sha256\":\"${stop_sha}\",\"version_present\":false,\"variant_present\":false,\"version\":\"\"}" >"$stop_snap/metadata.json"
+printf '%s\n' "$stop_snap" >"$CPA_KR01_STATE_DIR/latest-rollback"
+touch "$TMP/stop-fail"
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STOP_FAIL="$TMP/stop-fail" CPA_KR01_READY_TRIES=1 CPA_KR01_READY_DELAY_MS=1 cpa_kr01_rollback_inner ) >"$TMP/rb-stop.out" 2>"$TMP/rb-stop.err"; then
+  fail "rollback refuses replace after stop failure"
+else
+  rb_status=$?
+  if [[ "$rb_status" -eq 1 && "$(cpa_kr01_sha256 "$CPA_KR01_LIVE_BIN")" == "$pre_sha" ]] && grep -q 'could not stop live unit cleanly' "$TMP/rb-stop.err"; then
+    pass "rollback refuses replace after stop failure"
+  else
+    fail "rollback refuses replace after stop failure [status=$rb_status]"
+  fi
+fi
+rm -f "$TMP/stop-fail"
+unset CPA_KR01_TEST_STOP_FAIL
+
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_MAINPID="$$" CPA_KR01_READY_TRIES=1 CPA_KR01_READY_DELAY_MS=1 cpa_kr01_rollback_inner ) >"$TMP/rb-partial.out" 2>"$TMP/rb-partial.err"; then
+  fail "rollback refuses replace when MainPID survives stop"
+else
+  rb_status=$?
+  if [[ "$rb_status" -eq 1 && "$(cpa_kr01_sha256 "$CPA_KR01_LIVE_BIN")" == "$pre_sha" ]] && grep -q 'live still running after stop' "$TMP/rb-partial.err"; then
+    pass "rollback refuses replace when MainPID survives stop"
+  else
+    fail "rollback refuses replace when MainPID survives stop [status=$rb_status]"
+  fi
+fi
+unset CPA_KR01_TEST_MAINPID
+
+snapdir2="$TMP/rollback-ok"
+mkdir -p "$snapdir2"
+write_elf_marked "$snapdir2/cli-proxy-api" 183 "rollback-ok-snapshot"
+oksha="$(cpa_kr01_sha256 "$snapdir2/cli-proxy-api")"
+if [[ "$oksha" == "$pre_sha" ]]; then
+  fail "rollback snapshot bytes distinguishable from live bytes"
+else
+  pass "rollback snapshot bytes distinguishable from live bytes"
+fi
+printf '%s\n' "{\"binary_sha256\":\"${oksha}\",\"version_present\":false,\"variant_present\":false,\"version\":\"\"}" >"$snapdir2/metadata.json"
+printf '%s\n' "$snapdir2" >"$CPA_KR01_STATE_DIR/latest-rollback"
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_MAINPID=0 CPA_KR01_READY_TRIES=1 CPA_KR01_READY_DELAY_MS=1 cpa_kr01_rollback_inner ) >"$TMP/rb-ok.out" 2>"$TMP/rb-ok.err"; then
+  fail "rollback mock does not claim success without PID/health proof"
+else
+  rb_status=$?
+  if [[ "$rb_status" -eq 1 && "$(cpa_kr01_sha256 "$CPA_KR01_LIVE_BIN")" == "$oksha" ]] && grep -q 'readiness failed' "$TMP/rb-ok.err"; then
+    pass "rollback restores distinguishable snapshot bytes and reports unverified readiness"
+  else
+    fail "rollback restores distinguishable snapshot bytes and reports unverified readiness [status=$rb_status]"
+  fi
+fi
+
+CPA_KR01_READY_TRIES=1
+CPA_KR01_READY_DELAY_MS=1
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_MAINPID=0 cpa_kr01_wait_ready "127.0.0.1" "8317" "$CPA_KR01_LIVE_UNIT" "$CPA_KR01_LIVE_BIN" ) >/dev/null 2>&1; then
+  fail "wait_ready rejects zero MainPID"
+else
+  pass "wait_ready rejects zero MainPID"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_MAINPID=not-a-pid cpa_kr01_wait_ready "127.0.0.1" "8317" "$CPA_KR01_LIVE_UNIT" "$CPA_KR01_LIVE_BIN" ) >/dev/null 2>&1; then
+  fail "wait_ready rejects nonnumeric MainPID"
+else
+  pass "wait_ready rejects nonnumeric MainPID"
+fi
+
+unit_test_path="$TMP/generated-canary.service"
+cpa_kr01_write_canary_unit "$unit_test_path"
+for name in HOME_JWT home_jwt PGSTORE_DSN pgstore_dsn GITSTORE_GIT_URL gitstore_git_url OBJECTSTORE_ENDPOINT objectstore_endpoint; do
+  if grep '^UnsetEnvironment=' "$unit_test_path" | tr '= ' '\n' | grep -Fxq "$name"; then
+    pass "canary clears inherited $name"
+  else
+    fail "canary clears inherited $name"
+  fi
+done
 
 if [[ "$FAILS" -ne 0 ]]; then
   echo "FAILED $FAILS" >&2

@@ -37,6 +37,10 @@ cpa_kr01_paths_init
 cpa_kr01_canary_name_avoids_installer_pkill
 
 cleanup() {
+  if [[ "${CPA_KR01_CANARY_GUARD:-0}" == 1 ]]; then
+    CPA_KR01_CANARY_GUARD=0
+    cpa_kr01_stop_owned_canary || echo "ERROR: canary cleanup failed" >&2
+  fi
   if [[ "${CPA_KR01_PROMOTE_GUARD:-0}" == 1 ]]; then
     CPA_KR01_PROMOTE_GUARD=0
     cpa_kr01_log "promote guard: rolling back after signal or failure"
@@ -180,6 +184,7 @@ cmd_canary() {
   cpa_kr01_parse_canary_keys_count "${CPA_KR01_CANARY_DIR}/config.yaml" >/dev/null
   cpa_kr01_write_canary_unit "$CPA_KR01_CANARY_UNIT_PATH"
   cpa_kr01_user_systemctl daemon-reload
+  CPA_KR01_CANARY_GUARD=1
   cpa_kr01_user_systemctl start "${CPA_KR01_CANARY_UNIT}"
   if ! cpa_kr01_wait_ready "127.0.0.1" "$CPA_KR01_CANARY_PORT" "$CPA_KR01_CANARY_UNIT" "$CPA_KR01_CANARY_BIN"; then
     if ! cpa_kr01_stop_owned_canary; then
@@ -190,6 +195,7 @@ cmd_canary() {
   local sha
   sha="$(cpa_kr01_sha256 "$CPA_KR01_CANARY_BIN")"
   cpa_kr01_write_canary_ok "${CPA_KR01_STATE_DIR}/canary-ok" "$sha"
+  CPA_KR01_CANARY_GUARD=0
   cpa_kr01_log "canary ready on 127.0.0.1:${CPA_KR01_CANARY_PORT} pin ${CPA_KR01_PIN_VERSION}"
 }
 
