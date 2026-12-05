@@ -642,8 +642,21 @@ for a in "$@"; do
       fi
       exit 0
       ;;
-    is-active) echo "${CPA_KR01_TEST_ACTIVE:-inactive}"; exit 0 ;;
-    is-enabled) echo disabled; exit 0 ;;
+    is-active)
+      echo "${CPA_KR01_TEST_ACTIVE:-inactive}"
+      case "${CPA_KR01_TEST_ACTIVE:-inactive}" in
+        active|reloading) exit 0 ;;
+        *) exit 3 ;;
+      esac
+      ;;
+    is-enabled)
+      echo "${CPA_KR01_TEST_ENABLED:-disabled}"
+      case "${CPA_KR01_TEST_ENABLED:-disabled}" in
+        enabled|enabled-runtime|static|alias|generated|transient|indirect) exit 0 ;;
+        disabled|disabled-runtime) exit 1 ;;
+        *) exit 4 ;;
+      esac
+      ;;
     disable|daemon-reload) exit 0 ;;
   esac
 done
@@ -848,9 +861,11 @@ done
 # Real CLI entrypoint transaction/cleanup (tempdir, no GitHub download).
 cli_root="$TMP/cli-root"
 cli_home="$TMP/cli-home"
-mkdir -p "$cli_root" "$cli_home" "$fake"
-printf 'test-machine\n' >"$TMP/machine-id"
-printf 'ID=debian\n' >"$TMP/os-release"
+fixture="$TMP/cpa-fixture"
+mkdir -p "$cli_root" "$cli_home" "$fake" "$fixture"
+printf 'test-machine\n' >"$fixture/machine-id"
+printf 'ID=debian\n' >"$fixture/os-release"
+touch "$fixture/.cpa-kr01-test-fixture"
 cat >"$fake/uname" <<'EOF'
 #!/bin/sh
 if [ "$1" = "-m" ]; then
@@ -868,8 +883,7 @@ cli_env() {
     CPA_KR01_ROOT="$cli_root" \
     CPA_KR01_EXECUTE=I_REVIEWED_AND_RELEASE_THIS_STEP \
     CPA_KR01_PIN_MACHINE_ID=test-machine \
-    CPA_KR01_MACHINE_ID_FILE="$TMP/machine-id" \
-    CPA_KR01_OS_RELEASE_FILE="$TMP/os-release" \
+    CPA_KR01_TEST_FIXTURE_ROOT="$fixture" \
     CPA_KR01_READY_TRIES="${CPA_KR01_READY_TRIES:-1}" \
     CPA_KR01_READY_DELAY_MS="${CPA_KR01_READY_DELAY_MS:-1}" \
     CPA_KR01_TEST_MAINPID="${CPA_KR01_TEST_MAINPID:-0}" \
@@ -885,6 +899,7 @@ mkdir -p "$CPA_KR01_LIVE_DIR" "$CPA_KR01_CANARY_DIR" "$CPA_KR01_STATE_DIR" \
   "$(dirname "$CPA_KR01_LIVE_UNIT_PATH")" "$(dirname "$CPA_KR01_LIVE_DROPIN_PATH")"
 write_elf "$CPA_KR01_LIVE_BIN" 183
 write_elf "$CPA_KR01_CANARY_BIN" 183
+chmod 0755 "$CPA_KR01_LIVE_BIN" "$CPA_KR01_CANARY_BIN"
 printf '8.1.12-0\n' >"$CPA_KR01_LIVE_DIR/version.txt"
 printf 'default\n' >"$CPA_KR01_LIVE_DIR/asset-variant.txt"
 printf 'config: 1\n' >"$CPA_KR01_LIVE_DIR/config.yaml"
@@ -921,33 +936,252 @@ else
   elif [[ "$(cpa_kr01_sha256 "$CPA_KR01_LIVE_BIN")" == "$live_sha_before" ]] && grep -q 'live stop failed' "$TMP/cli-promote.err"; then
     pass "CLI promote stop failure does not replace live binary"
   else
-    fail "CLI promote stop failure does not replace live binary"
+    fail "CLI promote stop failure does not replace live binary [err=$(tr '\n' ' ' <"$TMP/cli-promote.err")]"
   fi
 fi
 rm -f "$TMP/cli-stop-fail"
 
 PATH="$fake:$PATH" HOME="$cli_home" CPA_KR01_ROOT="$cli_root" \
-  CPA_KR01_EXECUTE=I_REVIEWED_AND_RELEASE_THIS_STEP \
-  CPA_KR01_PIN_MACHINE_ID=test-machine \
-  CPA_KR01_MACHINE_ID_FILE="$TMP/machine-id" \
-  CPA_KR01_OS_RELEASE_FILE="$TMP/os-release" \
-  CPA_KR01_READY_TRIES=40 CPA_KR01_READY_DELAY_MS=200 \
-  CPA_KR01_TEST_MAINPID=0 \
-  bash "${ROOT}/cpa-kr01-release.sh" canary >"$TMP/cli-int.out" 2>"$TMP/cli-int.err" &
-cli_pid=$!
-python3 -c 'import time; time.sleep(0.3)'
-kill -INT "$cli_pid" 2>/dev/null || true
-wait "$cli_pid"
-cli_code=$?
+  CPA_KR01_TEST_FIXTURE_ROOT="$fixture" \
+  python3 - "$ROOT" "$TMP/cli-int.out" "$TMP/cli-int.err" "$TMP/cli-int.rc" <<'PY'
+import os, signal, subprocess, sys, time
+script_root, out_path, err_path, rc_path = sys.argv[1:5]
+env = os.environ.copy()
+env["CPA_KR01_EXECUTE"] = "I_REVIEWED_AND_RELEASE_THIS_STEP"
+env["CPA_KR01_PIN_MACHINE_ID"] = "test-machine"
+env["CPA_KR01_READY_TRIES"] = "40"
+env["CPA_KR01_READY_DELAY_MS"] = "200"
+env["CPA_KR01_TEST_MAINPID"] = "0"
+with open(out_path, "w") as out, open(err_path, "w") as err:
+    proc = subprocess.Popen(
+        ["bash", os.path.join(script_root, "cpa-kr01-release.sh"), "canary"],
+        stdout=out,
+        stderr=err,
+        env=env,
+        start_new_session=True,
+    )
+    time.sleep(0.3)
+    proc.send_signal(signal.SIGINT)
+    try:
+        rc = proc.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = 124
+open(rc_path, "w").write(str(rc))
+PY
+cli_code="$(cat "$TMP/cli-int.rc")"
 if [[ "$cli_code" -eq 130 ]]; then
   pass "CLI INT during live wait_ready exits 130"
 else
-  fail "CLI INT during live wait_ready exits 130 [code=$cli_code]"
+  fail "CLI INT during live wait_ready exits 130 [code=$cli_code err=$(tr '\n' ' ' <"$TMP/cli-int.err")]"
 fi
 if [[ ! -f "${CPA_KR01_STATE_DIR}/canary-ok" ]]; then
   pass "CLI INT does not leave canary-ok"
 else
   fail "CLI INT does not leave canary-ok"
+fi
+
+# Fail-closed unit state / timeout regressions.
+if ! cpa_kr01_unit_stopped_state activating && ! cpa_kr01_unit_stopped_state deactivating && ! cpa_kr01_unit_stopped_state unknown; then
+  pass "transitioning/unknown states are not stopped"
+else
+  fail "transitioning/unknown states are not stopped"
+fi
+if cpa_kr01_unit_stopped_state inactive && cpa_kr01_unit_stopped_state failed && ! cpa_kr01_unit_stopped_state dead; then
+  pass "inactive and failed are stopped ActiveStates; dead is SubState"
+else
+  fail "inactive and failed are stopped ActiveStates; dead is SubState"
+fi
+
+cat >"$fake/systemctl" <<'EOF'
+#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    is-active)
+      if [ -n "${CPA_KR01_TEST_ACTIVE:-}" ]; then
+        echo "$CPA_KR01_TEST_ACTIVE"
+        exit 3
+      fi
+      echo inactive
+      exit 3
+      ;;
+    show)
+      if [ -n "${CPA_KR01_TEST_SHOW_HANG:-}" ] && [ -f "${CPA_KR01_TEST_SHOW_HANG}" ]; then
+        sleep 30
+      fi
+      if [ -n "${CPA_KR01_TEST_MAINPID:-}" ]; then
+        echo "$CPA_KR01_TEST_MAINPID"
+        exit 0
+      fi
+      echo garbage-pid
+      exit 0
+      ;;
+  esac
+done
+exit 0
+EOF
+chmod 0755 "$fake/systemctl"
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_ACTIVE=activating cpa_kr01_refuse_active_system_unit ) >/dev/null 2>"$TMP/active-activating.err"; then
+  fail "refuse activating system unit"
+else
+  pass "refuse activating system unit"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_ACTIVE=unknown cpa_kr01_refuse_active_system_unit ) >/dev/null 2>"$TMP/active-unknown.err"; then
+  fail "refuse unknown system unit state"
+else
+  pass "refuse unknown system unit state"
+fi
+if ( PATH="$fake:$PATH" cpa_kr01_unit_mainpid cliproxyapi.service ) >/dev/null 2>"$TMP/pid-garbage.err"; then
+  fail "MainPID rejects garbage stdout"
+else
+  pass "MainPID rejects garbage stdout"
+fi
+touch "$TMP/show-hang"
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_SHOW_HANG="$TMP/show-hang" CPA_KR01_SYSTEMCTL_CAPTURE_TIMEOUT=1 cpa_kr01_unit_mainpid cliproxyapi.service ) >/dev/null 2>"$TMP/pid-timeout.err"; then
+  fail "MainPID timeout fails closed"
+else
+  if grep -q 'timed out' "$TMP/pid-timeout.err"; then
+    pass "MainPID timeout fails closed"
+  else
+    fail "MainPID timeout fails closed [$(tr '\n' ' ' <"$TMP/pid-timeout.err")]"
+  fi
+fi
+rm -f "$TMP/show-hang"
+cat >"$fake/ss" <<'EOF'
+#!/bin/sh
+sleep 30
+EOF
+chmod 0755 "$fake/ss"
+if ( PATH="$fake:$PATH" CPA_KR01_SS_TIMEOUT=1 cpa_kr01_ss_lptn ) >/dev/null 2>"$TMP/ss-timeout.err"; then
+  fail "ss timeout fails closed"
+else
+  if grep -q 'timed out' "$TMP/ss-timeout.err"; then
+    pass "ss timeout fails closed"
+  else
+    fail "ss timeout fails closed [$(tr '\n' ' ' <"$TMP/ss-timeout.err")]"
+  fi
+fi
+if ( CPA_KR01_TEST_FIXTURE_ROOT=/etc cpa_kr01_on_allowlisted_host ); then
+  fail "fixture root outside temp is ignored"
+else
+  pass "fixture root outside temp is ignored"
+fi
+
+cat >"$fake/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s' "${CPA_KR01_TEST_STDOUT-}"
+exit "${CPA_KR01_TEST_RC:-0}"
+EOF
+chmod 0755 "$fake/systemctl"
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='inactive' CPA_KR01_TEST_RC=1 cpa_kr01_read_is_active is-active u ) >/dev/null 2>&1; then
+  fail "is-active rejects rc1 stdout inactive"
+else
+  pass "is-active rejects rc1 stdout inactive"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='inactive' CPA_KR01_TEST_RC=4 cpa_kr01_read_is_active is-active u ) >/dev/null 2>&1; then
+  fail "is-active rejects rc4 stdout inactive"
+else
+  pass "is-active rejects rc4 stdout inactive"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='inactive
+garbage' CPA_KR01_TEST_RC=3 cpa_kr01_read_is_active is-active u ) >/dev/null 2>&1; then
+  fail "is-active rejects multiline inactive"
+else
+  pass "is-active rejects multiline inactive"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='inactive extra' CPA_KR01_TEST_RC=3 cpa_kr01_read_is_active is-active u ) >/dev/null 2>&1; then
+  fail "is-active rejects trailing garbage"
+else
+  pass "is-active rejects trailing garbage"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='' CPA_KR01_TEST_RC=0 cpa_kr01_read_is_active is-active u ) >/dev/null 2>&1; then
+  fail "is-active rejects empty success"
+else
+  pass "is-active rejects empty success"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='activating' CPA_KR01_TEST_RC=3 cpa_kr01_read_is_active is-active u ) >/dev/null 2>&1; then
+  fail "is-active rejects transitioning activating"
+else
+  pass "is-active rejects transitioning activating"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='deactivating' CPA_KR01_TEST_RC=3 cpa_kr01_read_is_active is-active u ) >/dev/null 2>&1; then
+  fail "is-active rejects transitioning deactivating"
+else
+  pass "is-active rejects transitioning deactivating"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='dead' CPA_KR01_TEST_RC=3 cpa_kr01_read_is_active is-active u ) >/dev/null 2>&1; then
+  fail "is-active rejects SubState dead"
+else
+  pass "is-active rejects SubState dead"
+fi
+if token="$(PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='failed' CPA_KR01_TEST_RC=3 cpa_kr01_read_is_active is-active u)"; then
+  if [[ "$token" == "failed" ]]; then
+    pass "is-active accepts rc3 failed"
+  else
+    fail "is-active accepts rc3 failed [token=$token]"
+  fi
+else
+  fail "is-active accepts rc3 failed"
+fi
+if token="$(PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='inactive' CPA_KR01_TEST_RC=3 cpa_kr01_read_is_active is-active u)"; then
+  if [[ "$token" == "inactive" ]]; then
+    pass "is-active accepts rc3 inactive"
+  else
+    fail "is-active accepts rc3 inactive [token=$token]"
+  fi
+else
+  fail "is-active accepts rc3 inactive"
+fi
+if token="$(PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='active' CPA_KR01_TEST_RC=0 cpa_kr01_read_is_active is-active u)"; then
+  if [[ "$token" == "active" ]]; then
+    pass "is-active accepts rc0 active"
+  else
+    fail "is-active accepts rc0 active [token=$token]"
+  fi
+else
+  fail "is-active accepts rc0 active"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='masked' CPA_KR01_TEST_RC=1 cpa_kr01_read_is_enabled is-enabled u ) >/dev/null 2>&1; then
+  fail "is-enabled rejects masked"
+else
+  pass "is-enabled rejects masked"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='not-found' CPA_KR01_TEST_RC=4 cpa_kr01_read_is_enabled is-enabled u ) >/dev/null 2>&1; then
+  fail "is-enabled rejects not-found rc4"
+else
+  pass "is-enabled rejects not-found rc4"
+fi
+if ( PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='garbage' CPA_KR01_TEST_RC=0 cpa_kr01_read_is_enabled is-enabled u ) >/dev/null 2>&1; then
+  fail "is-enabled rejects unsupported enablement state"
+else
+  pass "is-enabled rejects unsupported enablement state"
+fi
+if token="$(PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='disabled' CPA_KR01_TEST_RC=1 cpa_kr01_read_is_enabled is-enabled u)"; then
+  if [[ "$token" == "disabled" ]]; then
+    pass "is-enabled accepts rc1 disabled"
+  else
+    fail "is-enabled accepts rc1 disabled [token=$token]"
+  fi
+else
+  fail "is-enabled accepts rc1 disabled"
+fi
+if token="$(PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='enabled' CPA_KR01_TEST_RC=0 cpa_kr01_read_is_enabled is-enabled u)"; then
+  if [[ "$token" == "enabled" ]]; then
+    pass "is-enabled accepts rc0 enabled"
+  else
+    fail "is-enabled accepts rc0 enabled [token=$token]"
+  fi
+else
+  fail "is-enabled accepts rc0 enabled"
+fi
+if token="$(PATH="$fake:$PATH" CPA_KR01_TEST_STDOUT='static' CPA_KR01_TEST_RC=0 cpa_kr01_read_is_enabled is-enabled u)"; then
+  if [[ "$token" == "static" ]]; then
+    pass "is-enabled accepts rc0 static"
+  else
+    fail "is-enabled accepts rc0 static [token=$token]"
+  fi
+else
+  fail "is-enabled accepts rc0 static"
 fi
 
 if [[ "$FAILS" -ne 0 ]]; then

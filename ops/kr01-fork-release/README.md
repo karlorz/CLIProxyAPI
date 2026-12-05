@@ -1,40 +1,45 @@
-# kr01 guarded canary-then-promote (v8.1.15-0)
+# kr01 canary-then-promote (selected tag v8.1.15-0)
 
-Source-only review against published PR 213 head `2ebdb07144eb96c026089cb61e655ef76a769a60` (all GitHub checks green on that head). These edits are unpublished. Do not treat the prior green run as coverage of this patch.
+Guarded host upgrade for `karlorz/CLIProxyAPI` tag **v8.1.15-0** on kr01. Live unit is user systemd `cliproxyapi.service` on `127.0.0.1:8317`. Canary uses a separate tree, binary name `cpa-canary`, and `127.0.0.1:8318`. Do not run `cliproxyapi-installer upgrade`.
 
-## Unpublished parent edits reviewed
+## Operator flow (after parent review and green GitHub CI)
 
-`cpa_kr01_user_systemctl` and `cpa_kr01_unit_mainpid` were local-only vs `2ebdb071`. MainPID timeout previously printed `0` (looked inactive). Mutation `systemctl --user` had a 10s timeout but no stdin close and no missing-binary error.
+On kr01, with private `CPA_KR01_PIN_MACHINE_ID` set:
 
-## Changes relative to `2ebdb071`
+```bash
+export CPA_KR01_EXECUTE=I_REVIEWED_AND_RELEASE_THIS_STEP
+export CPA_KR01_PIN_MACHINE_ID=...   # private, never committed
+cd /root/cliproxyapi-ops/tooling
+bash ./cpa-kr01-release.sh plan
+bash ./cpa-kr01-release.sh canary
+bash ./cpa-kr01-release.sh promote
+bash ./cpa-kr01-release.sh stop-canary
+```
 
-| Location | Change |
-|---|---|
-| `lib/cpa-kr01-release.inc.sh:480` | `cpa_kr01_systemctl_capture` — 5s timeout, `stdin=DEVNULL`, stdout kept, timeout/missing fail closed |
-| `lib/cpa-kr01-release.inc.sh:504` | `cpa_kr01_unit_mainpid` — integer PID only; timeout/missing/garbage return 1, never fake `0` |
-| `lib/cpa-kr01-release.inc.sh:165` | `cpa_kr01_refuse_active_system_unit` — bounded capture; unknown state refuses |
-| `lib/cpa-kr01-release.inc.sh:678` | `cpa_kr01_ss_lptn` — 5s timeout; listen/preflight/ready use it |
-| `lib/cpa-kr01-release.inc.sh:847` | `cpa_kr01_user_systemctl` — 10s timeout, `stdin=DEVNULL`, timeout/missing stderr + exit 1 |
-| `lib/cpa-kr01-release.inc.sh:967` / `:1016` | stop paths use capture for is-active/enablement; unknown state does not continue |
-| `lib/cpa-kr01-release.inc.sh:523` / `:590` | snapshot/concurrency fail if MainPID cannot be read |
-| `lib/cpa-kr01-release.inc.sh:109` | optional `CPA_KR01_MACHINE_ID_FILE` / `CPA_KR01_OS_RELEASE_FILE` for tempdir CLI |
-| `cpa-kr01-release.sh:187` | failed canary `start` stops owned unit only, then dies |
-| `tests/cpa-kr01-release-test.sh` | real-entrypoint canary (live not ready), promote stop-fail (no binary replace), INT 130 |
+Rollback: `bash ./cpa-kr01-release.sh rollback`. Live config, auths, and plugin-store drop-in are not rewritten.
 
-Preserved from `2ebdb071`: exact local-column `ss` parse and IPv6/wildcard reject, exact PID set + `/proc/PID/exe`, conditional preflight failures, rollback stop before replace, canary cleanup guard, inherited backend `UnsetEnvironment`, EXIT/INT 130/TERM 143. User Go files and `?? .cursor/` untouched.
+## Safety
 
-## CI commands (UNRUN this stage)
+- Allowlist is `/etc/machine-id` + `uname -m` + `/etc/os-release` against the pin. Tempdir tests may set `CPA_KR01_TEST_FIXTURE_ROOT` only under `/tmp` or `/var/tmp` with a `.cpa-kr01-test-fixture` sentinel.
+- `ss` and `systemctl` calls used for mutate/ready/stop are bounded (ss 5s, capture 5s, user mutate 10s) and fail closed.
+- `systemctl is-active` is accepted only as exit 0 + `active`, or exit 3 + `inactive`/`failed` (LSB not-running). Extra lines, extra tokens, rc 1/4, error text, `activating`/`deactivating`, and SubState `dead` are refused. Leftover system unit must be `inactive` before mutate.
+- `systemctl is-enabled` is accepted as exit 0 + `enabled`/`enabled-runtime` (then disable), exit 1 + `disabled`/`disabled-runtime`, or exit 0 + `static`/`alias`/`generated`/`transient`/`indirect` (no persistent enablement). `masked`, `not-found`, rc 4, and garbage refuse.
+- MainPID must be an integer from `systemctl show` exit 0. Timeouts do not report PID 0.
+- Failed canary start cleans only an owned canary. Rollback does not replace the live binary if stop fails.
+- Listeners must be exactly `127.0.0.1:port`. IPv6 and wildcards are rejected.
+
+## Tests
 
 ```bash
 bash ops/kr01-fork-release/tests/cpa-kr01-release-test.sh
 ```
 
-PR job: `.github/workflows/pr-test-build.yml` job `ops-kr01-fork-release` (pull_request, skip `bot/release-pr`). Manual: `.github/workflows/ops-kr01-release-tempdir.yml` with `tempdir_token=tempdir-mocked-only`.
+PR CI: `.github/workflows/pr-test-build.yml` job `ops-kr01-fork-release` (skip `bot/release-pr`). Operators should confirm the current PR head is green before execute.
 
-## Remaining production risks
+## Production risks still open
 
-- Plan/status remote probe still uses unbounded `ss`/`systemctl` (read-only).
-- SIGKILL cannot run EXIT rollback/canary cleanup.
-- Tempdir CLI still cannot execute the aarch64 binary or download the pin tarball; start/ready of the real unit is kr01-only.
-- `/v1/models` remains unapproved.
-- Parent must API-publish, wait for GitHub CI on the new head, then authorize `CPA_KR01_EXECUTE` on kr01. No host upload/deploy/restart in this stage.
+- Plan/status SSH probe is unbounded.
+- SIGKILL skips EXIT cleanup.
+- Real aarch64 process start is kr01-only.
+- `/v1/models` is not approved.
+- Host upload and `CPA_KR01_EXECUTE` remain parent-gated.
