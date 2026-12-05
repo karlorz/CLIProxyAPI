@@ -108,13 +108,15 @@ cpa_kr01_require_execute_token() {
 
 cpa_kr01_on_allowlisted_host() {
   local machine_id="" arch="" os_id=""
-  if [[ -r /etc/machine-id ]]; then
-    machine_id="$(tr -d '[:space:]' </etc/machine-id)"
+  local machine_file="${CPA_KR01_MACHINE_ID_FILE:-/etc/machine-id}"
+  local os_file="${CPA_KR01_OS_RELEASE_FILE:-/etc/os-release}"
+  if [[ -r "$machine_file" ]]; then
+    machine_id="$(tr -d '[:space:]' <"$machine_file")"
   fi
   arch="$(uname -m)"
-  if [[ -r /etc/os-release ]]; then
+  if [[ -r "$os_file" ]]; then
     # shellcheck disable=SC1091
-    os_id="$(. /etc/os-release && printf '%s' "$ID")"
+    os_id="$(. "$os_file" && printf '%s' "$ID")"
   fi
   [[ -n "${CPA_KR01_PIN_MACHINE_ID:-}" && "$machine_id" == "$CPA_KR01_PIN_MACHINE_ID" ]] || return 1
   [[ "$arch" == "${CPA_KR01_PIN_ARCH}" ]] || return 1
@@ -161,12 +163,14 @@ cpa_kr01_system_unit_state() {
 }
 
 cpa_kr01_refuse_active_system_unit() {
-  if command -v systemctl >/dev/null 2>&1; then
-    local active
-    active="$(systemctl is-active cliproxyapi.service 2>/dev/null || true)"
-    if [[ "$active" == "active" ]]; then
-      cpa_kr01_die "system cliproxyapi.service is active; refuse to proceed (dual-manager bind risk). Disabled leftover unit file may remain."
-    fi
+  local active=""
+  command -v systemctl >/dev/null 2>&1 || cpa_kr01_die "systemctl not found; cannot verify system cliproxyapi.service is inactive"
+  if ! active="$(cpa_kr01_systemctl_capture is-active cliproxyapi.service)"; then
+    cpa_kr01_die "cannot determine system cliproxyapi.service state"
+  fi
+  active="$(printf '%s' "$active" | tr -d '[:space:]')"
+  if [[ "$active" == "active" ]]; then
+    cpa_kr01_die "system cliproxyapi.service is active; refuse to proceed (dual-manager bind risk). Disabled leftover unit file may remain."
   fi
 }
 
@@ -473,19 +477,52 @@ print("config-ok")
 PY
 }
 
+cpa_kr01_systemctl_capture() {
+  python3 - "$@" <<'PY'
+import subprocess, sys
+try:
+    result = subprocess.run(
+        ["systemctl", *sys.argv[1:]],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+except subprocess.TimeoutExpired:
+    print("ERROR: systemctl timed out after 5 seconds", file=sys.stderr)
+    raise SystemExit(1)
+except FileNotFoundError:
+    print("ERROR: systemctl not found", file=sys.stderr)
+    raise SystemExit(1)
+sys.stdout.write(result.stdout)
+if result.stdout.strip() != "" or result.returncode == 0:
+    raise SystemExit(0)
+raise SystemExit(result.returncode)
+PY
+}
+
 cpa_kr01_unit_mainpid() {
-  local unit="$1"
+  local unit="$1" pid=""
   if ! command -v systemctl >/dev/null 2>&1; then
-    echo "0"
-    return 0
+    echo "ERROR: systemctl not found; cannot read MainPID" >&2
+    return 1
   fi
-  systemctl --user show "$unit" -p MainPID --value 2>/dev/null || echo "0"
+  if ! pid="$(cpa_kr01_systemctl_capture --user show "$unit" -p MainPID --value)"; then
+    echo "ERROR: timed out or failed reading MainPID for $unit" >&2
+    return 1
+  fi
+  pid="$(printf '%s' "$pid" | tr -d '[:space:]')"
+  [[ "$pid" =~ ^[0-9]+$ ]] || {
+    echo "ERROR: MainPID for $unit is not an integer" >&2
+    return 1
+  }
+  printf '%s\n' "$pid"
 }
 
 cpa_kr01_snapshot_live_metadata() {
   local out="$1"
   local pid
-  pid="$(cpa_kr01_unit_mainpid "$CPA_KR01_LIVE_UNIT")"
+  pid="$(cpa_kr01_unit_mainpid "$CPA_KR01_LIVE_UNIT")" || return 1
   python3 - "$out" "$CPA_KR01_LIVE_DIR" "$CPA_KR01_LIVE_BIN" \
     "${CPA_KR01_LIVE_DIR}/config.yaml" "$CPA_KR01_LIVE_UNIT_PATH" "$CPA_KR01_LIVE_DROPIN_PATH" "$pid" <<'PY'
 import hashlib, json, os, sys, time
@@ -550,7 +587,7 @@ cpa_kr01_concurrency_keys() {
 cpa_kr01_metadata_changed() {
   local old_path="$1"
   local pid
-  pid="$(cpa_kr01_unit_mainpid "$CPA_KR01_LIVE_UNIT")"
+  pid="$(cpa_kr01_unit_mainpid "$CPA_KR01_LIVE_UNIT")" || return 1
   python3 - "$old_path" "$CPA_KR01_LIVE_DIR" "$CPA_KR01_LIVE_BIN" \
     "${CPA_KR01_LIVE_DIR}/config.yaml" "$CPA_KR01_LIVE_UNIT_PATH" "$CPA_KR01_LIVE_DROPIN_PATH" "$pid" <<'PY'
 import hashlib, json, os, sys
@@ -636,6 +673,29 @@ cpa_kr01_require_nonempty() {
 
 cpa_kr01_require_ss() {
   command -v ss >/dev/null 2>&1 || cpa_kr01_die "ss is required for bind/PID proofs"
+}
+
+cpa_kr01_ss_lptn() {
+  python3 -c 'import subprocess, sys
+try:
+    result = subprocess.run(
+        ["ss", "-lptn"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+except subprocess.TimeoutExpired:
+    print("ERROR: ss -lptn timed out after 5 seconds", file=sys.stderr)
+    raise SystemExit(1)
+except FileNotFoundError:
+    print("ERROR: ss not found", file=sys.stderr)
+    raise SystemExit(1)
+if result.returncode != 0:
+    print("ERROR: ss -lptn failed", file=sys.stderr)
+    raise SystemExit(1)
+sys.stdout.write(result.stdout)
+' 
 }
 
 cpa_kr01_ss_parse_exact() {
@@ -785,7 +845,22 @@ EOS
 }
 
 cpa_kr01_user_systemctl() {
-  systemctl --user "$@"
+  python3 - "$@" <<'PY'
+import subprocess, sys
+try:
+    result = subprocess.run(
+        ["systemctl", "--user", *sys.argv[1:]],
+        stdin=subprocess.DEVNULL,
+        timeout=10,
+    )
+except subprocess.TimeoutExpired:
+    print("ERROR: systemctl --user timed out after 10 seconds", file=sys.stderr)
+    raise SystemExit(1)
+except FileNotFoundError:
+    print("ERROR: systemctl not found", file=sys.stderr)
+    raise SystemExit(1)
+raise SystemExit(result.returncode)
+PY
 }
 
 cpa_kr01_expected_canary_exec() {
@@ -836,7 +911,7 @@ cpa_kr01_live_already_pinned() {
 cpa_kr01_listen_lines() {
   local host="$1" port="$2"
   cpa_kr01_require_ss
-  ss -lptn | cpa_kr01_ss_parse_exact "$host" "$port"
+  cpa_kr01_ss_lptn | cpa_kr01_ss_parse_exact "$host" "$port"
 }
 
 cpa_kr01_port_free() {
@@ -869,7 +944,7 @@ cpa_kr01_wait_ready() {
     pid="$(cpa_kr01_unit_mainpid "$unit")"
     if [[ "$pid" =~ ^[0-9]+$ ]] && (( 10#$pid > 0 )) \
       && cpa_kr01_pid_exe_matches "$pid" "$expected_bin" >/dev/null 2>&1 \
-      && lines="$(ss -lptn | cpa_kr01_ss_parse_exact "$host" "$port")" \
+      && lines="$(cpa_kr01_ss_lptn | cpa_kr01_ss_parse_exact "$host" "$port")" \
       && n="$(printf '%s\n' "$lines" | sed '/^$/d' | wc -l | tr -d ' ')" \
       && [[ "$n" == "1" ]] \
       && cpa_kr01_ss_pids_match_mainpid "$lines" "$pid" \
@@ -913,8 +988,12 @@ cpa_kr01_stop_owned_canary() {
     echo "ERROR: canary stop failed" >&2
     return 1
   fi
-  local active
-  active="$(systemctl --user is-active "$CPA_KR01_CANARY_UNIT" 2>/dev/null || true)"
+  local active enabled
+  if ! active="$(cpa_kr01_systemctl_capture --user is-active "$CPA_KR01_CANARY_UNIT")"; then
+    echo "ERROR: cannot determine canary unit state after stop" >&2
+    return 1
+  fi
+  active="$(printf '%s' "$active" | tr -d '[:space:]')"
   if [[ "$active" == "active" ]]; then
     echo "ERROR: canary unit still active after stop" >&2
     return 1
@@ -923,8 +1002,11 @@ cpa_kr01_stop_owned_canary() {
     echo "ERROR: canary port still occupied after stop" >&2
     return 1
   }
-  local enabled
-  enabled="$(systemctl --user is-enabled "$CPA_KR01_CANARY_UNIT" 2>/dev/null || true)"
+  if ! enabled="$(cpa_kr01_systemctl_capture --user is-enabled "$CPA_KR01_CANARY_UNIT")"; then
+    echo "ERROR: cannot determine canary unit enablement after stop" >&2
+    return 1
+  fi
+  enabled="$(printf '%s' "$enabled" | tr -d '[:space:]')"
   if [[ "$enabled" == "enabled" ]]; then
     cpa_kr01_user_systemctl disable "$CPA_KR01_CANARY_UNIT" || return 1
   fi
@@ -943,8 +1025,17 @@ cpa_kr01_stop_live_verified() {
     return 1
   fi
   local active pid
-  active="$(systemctl --user is-active "$CPA_KR01_LIVE_UNIT" 2>/dev/null || true)"
-  pid="$(cpa_kr01_unit_mainpid "$CPA_KR01_LIVE_UNIT")"
+  if ! active="$(cpa_kr01_systemctl_capture --user is-active "$CPA_KR01_LIVE_UNIT")"; then
+    cpa_kr01_user_systemctl start "$CPA_KR01_LIVE_UNIT" || true
+    echo "ERROR: cannot determine live unit state after stop; start attempted" >&2
+    return 1
+  fi
+  active="$(printf '%s' "$active" | tr -d '[:space:]')"
+  if ! pid="$(cpa_kr01_unit_mainpid "$CPA_KR01_LIVE_UNIT")"; then
+    cpa_kr01_user_systemctl start "$CPA_KR01_LIVE_UNIT" || true
+    echo "ERROR: cannot read live MainPID after stop; start attempted" >&2
+    return 1
+  fi
   if [[ "$active" == "active" || ( "$pid" != "0" && -n "$pid" ) ]]; then
     cpa_kr01_user_systemctl start "$CPA_KR01_LIVE_UNIT" || true
     echo "ERROR: live still running after stop; start attempted" >&2
@@ -962,7 +1053,7 @@ cpa_kr01_canary_preflight() {
   cpa_kr01_require_ss
   cpa_kr01_refuse_symlink "$CPA_KR01_CANARY_DIR" || cpa_kr01_die "canary dir symlink check failed"
   cpa_kr01_refuse_symlink "$CPA_KR01_CANARY_BIN" || cpa_kr01_die "canary binary symlink check failed"
-  if ! ss_out="$(ss -lptn)"; then
+  if ! ss_out="$(cpa_kr01_ss_lptn)"; then
     cpa_kr01_die "ss -lptn failed during canary preflight"
   fi
   if ! lines="$(printf '%s\n' "$ss_out" | cpa_kr01_ss_parse_exact "127.0.0.1" "$CPA_KR01_CANARY_PORT")"; then

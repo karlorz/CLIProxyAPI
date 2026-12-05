@@ -845,6 +845,111 @@ for name in HOME_JWT home_jwt PGSTORE_DSN pgstore_dsn GITSTORE_GIT_URL gitstore_
   fi
 done
 
+# Real CLI entrypoint transaction/cleanup (tempdir, no GitHub download).
+cli_root="$TMP/cli-root"
+cli_home="$TMP/cli-home"
+mkdir -p "$cli_root" "$cli_home" "$fake"
+printf 'test-machine\n' >"$TMP/machine-id"
+printf 'ID=debian\n' >"$TMP/os-release"
+cat >"$fake/uname" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-m" ]; then
+  echo aarch64
+  exit 0
+fi
+exec /usr/bin/uname "$@"
+EOF
+chmod 0755 "$fake/uname"
+
+cli_env() {
+  env \
+    PATH="$fake:$PATH" \
+    HOME="$cli_home" \
+    CPA_KR01_ROOT="$cli_root" \
+    CPA_KR01_EXECUTE=I_REVIEWED_AND_RELEASE_THIS_STEP \
+    CPA_KR01_PIN_MACHINE_ID=test-machine \
+    CPA_KR01_MACHINE_ID_FILE="$TMP/machine-id" \
+    CPA_KR01_OS_RELEASE_FILE="$TMP/os-release" \
+    CPA_KR01_READY_TRIES="${CPA_KR01_READY_TRIES:-1}" \
+    CPA_KR01_READY_DELAY_MS="${CPA_KR01_READY_DELAY_MS:-1}" \
+    CPA_KR01_TEST_MAINPID="${CPA_KR01_TEST_MAINPID:-0}" \
+    CPA_KR01_TEST_ACTIVE="${CPA_KR01_TEST_ACTIVE:-inactive}" \
+    CPA_KR01_TEST_STOP_FAIL="${CPA_KR01_TEST_STOP_FAIL:-}" \
+    "$@"
+}
+
+cpa_kr01_paths_init
+export CPA_KR01_ROOT="$cli_root" HOME="$cli_home"
+cpa_kr01_paths_init
+mkdir -p "$CPA_KR01_LIVE_DIR" "$CPA_KR01_CANARY_DIR" "$CPA_KR01_STATE_DIR" \
+  "$(dirname "$CPA_KR01_LIVE_UNIT_PATH")" "$(dirname "$CPA_KR01_LIVE_DROPIN_PATH")"
+write_elf "$CPA_KR01_LIVE_BIN" 183
+write_elf "$CPA_KR01_CANARY_BIN" 183
+printf '8.1.12-0\n' >"$CPA_KR01_LIVE_DIR/version.txt"
+printf 'default\n' >"$CPA_KR01_LIVE_DIR/asset-variant.txt"
+printf 'config: 1\n' >"$CPA_KR01_LIVE_DIR/config.yaml"
+printf '[Service]\nExecStart=/root/cliproxyapi/cli-proxy-api\n' >"$CPA_KR01_LIVE_UNIT_PATH"
+printf 'plugin=1\n' >"$CPA_KR01_LIVE_DROPIN_PATH"
+live_sha_before="$(cpa_kr01_sha256 "$CPA_KR01_LIVE_BIN")"
+
+if cli_env CPA_KR01_READY_TRIES=1 bash "${ROOT}/cpa-kr01-release.sh" canary >"$TMP/cli-canary.out" 2>"$TMP/cli-canary.err"; then
+  fail "CLI canary refuses when live is not ready"
+else
+  if grep -qi 'permission denied' "$TMP/cli-canary.err"; then
+    fail "CLI canary permission denied"
+  elif [[ ! -f "${CPA_KR01_STATE_DIR}/canary-ok" ]] && [[ ! -f "$CPA_KR01_CANARY_OWNED_MARKER" ]] && grep -q 'readiness failed' "$TMP/cli-canary.err"; then
+    pass "CLI canary refuses when live is not ready without writing canary tree"
+  else
+    fail "CLI canary refuses when live is not ready without writing canary tree"
+  fi
+fi
+
+cpa_kr01_sha256 "$CPA_KR01_CANARY_BIN" >"$CPA_KR01_RECORDED_BIN_SHA"
+if ! pid0="$(PATH="$fake:$PATH" cpa_kr01_unit_mainpid "$CPA_KR01_LIVE_UNIT")"; then
+  fail "unit_mainpid reads fake show"
+else
+  pass "unit_mainpid reads fake show"
+fi
+PATH="$fake:$PATH" cpa_kr01_snapshot_live_metadata "${CPA_KR01_STATE_DIR}/live-at-canary.json" >/dev/null
+cpa_kr01_write_canary_ok "${CPA_KR01_STATE_DIR}/canary-ok" "$(cpa_kr01_sha256 "$CPA_KR01_CANARY_BIN")"
+touch "$TMP/cli-stop-fail"
+if cli_env CPA_KR01_TEST_STOP_FAIL="$TMP/cli-stop-fail" bash "${ROOT}/cpa-kr01-release.sh" promote >"$TMP/cli-promote.out" 2>"$TMP/cli-promote.err"; then
+  fail "CLI promote stop failure does not replace live binary"
+else
+  if grep -qi 'permission denied' "$TMP/cli-promote.err"; then
+    fail "CLI promote permission denied"
+  elif [[ "$(cpa_kr01_sha256 "$CPA_KR01_LIVE_BIN")" == "$live_sha_before" ]] && grep -q 'live stop failed' "$TMP/cli-promote.err"; then
+    pass "CLI promote stop failure does not replace live binary"
+  else
+    fail "CLI promote stop failure does not replace live binary"
+  fi
+fi
+rm -f "$TMP/cli-stop-fail"
+
+PATH="$fake:$PATH" HOME="$cli_home" CPA_KR01_ROOT="$cli_root" \
+  CPA_KR01_EXECUTE=I_REVIEWED_AND_RELEASE_THIS_STEP \
+  CPA_KR01_PIN_MACHINE_ID=test-machine \
+  CPA_KR01_MACHINE_ID_FILE="$TMP/machine-id" \
+  CPA_KR01_OS_RELEASE_FILE="$TMP/os-release" \
+  CPA_KR01_READY_TRIES=40 CPA_KR01_READY_DELAY_MS=200 \
+  CPA_KR01_TEST_MAINPID=0 \
+  bash "${ROOT}/cpa-kr01-release.sh" canary >"$TMP/cli-int.out" 2>"$TMP/cli-int.err" &
+cli_pid=$!
+python3 -c 'import time; time.sleep(0.3)'
+kill -INT "$cli_pid" 2>/dev/null || true
+wait "$cli_pid"
+cli_code=$?
+if [[ "$cli_code" -eq 130 ]]; then
+  pass "CLI INT during live wait_ready exits 130"
+else
+  fail "CLI INT during live wait_ready exits 130 [code=$cli_code]"
+fi
+if [[ ! -f "${CPA_KR01_STATE_DIR}/canary-ok" ]]; then
+  pass "CLI INT does not leave canary-ok"
+else
+  fail "CLI INT does not leave canary-ok"
+fi
+
 if [[ "$FAILS" -ne 0 ]]; then
   echo "FAILED $FAILS" >&2
   exit 1

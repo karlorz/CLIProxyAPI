@@ -1,37 +1,40 @@
 # kr01 guarded canary-then-promote (v8.1.15-0)
 
-Guarded tooling for the selected stable release. Production execution requires parent review, passing GitHub checks, and the private host allowlist. Development changes are reviewed in fork PR 213.
+Source-only review against published PR 213 head `2ebdb07144eb96c026089cb61e655ef76a769a60` (all GitHub checks green on that head). These edits are unpublished. Do not treat the prior green run as coverage of this patch.
 
-## Listener and transaction guards
+## Unpublished parent edits reviewed
 
-The listener parser reads the local-address column and rejects IPv6, wildcard, and other off-loopback binds on the target port. Readiness requires the exact service PID and executable plus healthy HTTP. Rollback verifies stop before replacing the binary. Canary start/state-recording failures trigger owned-unit cleanup.
+`cpa_kr01_user_systemctl` and `cpa_kr01_unit_mainpid` were local-only vs `2ebdb071`. MainPID timeout previously printed `0` (looked inactive). Mutation `systemctl --user` had a 10s timeout but no stdin close and no missing-binary error.
 
-`cpa_kr01_ss_parse_exact` uses `python3 -c` so stdin is the `ss` (or test) stream; a heredoc no longer swallows piped listen lines. `wait_ready` and `canary_preflight` go through that parser. Tests invoke `bash ops/.../cpa-kr01-release.sh` so mode `100644` is not a false pass; permission denied is an explicit fail. Parent traps remain `EXIT` cleanup, `INT` 130, `TERM` 143. Public pin still has empty `CPA_KR01_PIN_MACHINE_ID`; `cpa_kr01_require_nonempty` runs at allowlist. No local test run this stage.
+## Changes relative to `2ebdb071`
 
-`ss` is required. Port match is an exact `host:port` field (`8318` does not match `83180`). Readiness checks `/proc/PID/exe` against the expected binary. Snapshot fails if live `config.yaml`, user unit, or plugin-store drop-in is missing. `canary-ok` freezes the live-at-canary **content** sha256. Rollback compares snapshot binary sha to metadata **before** stopping live. Unknown loopback occupants and unknown units are refused; only an owned canary unit is stopped, and a failed canary start runs owned-only cleanup.
+| Location | Change |
+|---|---|
+| `lib/cpa-kr01-release.inc.sh:480` | `cpa_kr01_systemctl_capture` — 5s timeout, `stdin=DEVNULL`, stdout kept, timeout/missing fail closed |
+| `lib/cpa-kr01-release.inc.sh:504` | `cpa_kr01_unit_mainpid` — integer PID only; timeout/missing/garbage return 1, never fake `0` |
+| `lib/cpa-kr01-release.inc.sh:165` | `cpa_kr01_refuse_active_system_unit` — bounded capture; unknown state refuses |
+| `lib/cpa-kr01-release.inc.sh:678` | `cpa_kr01_ss_lptn` — 5s timeout; listen/preflight/ready use it |
+| `lib/cpa-kr01-release.inc.sh:847` | `cpa_kr01_user_systemctl` — 10s timeout, `stdin=DEVNULL`, timeout/missing stderr + exit 1 |
+| `lib/cpa-kr01-release.inc.sh:967` / `:1016` | stop paths use capture for is-active/enablement; unknown state does not continue |
+| `lib/cpa-kr01-release.inc.sh:523` / `:590` | snapshot/concurrency fail if MainPID cannot be read |
+| `lib/cpa-kr01-release.inc.sh:109` | optional `CPA_KR01_MACHINE_ID_FILE` / `CPA_KR01_OS_RELEASE_FILE` for tempdir CLI |
+| `cpa-kr01-release.sh:187` | failed canary `start` stops owned unit only, then dies |
+| `tests/cpa-kr01-release-test.sh` | real-entrypoint canary (live not ready), promote stop-fail (no binary replace), INT 130 |
 
-## Tests and workflow
+Preserved from `2ebdb071`: exact local-column `ss` parse and IPv6/wildcard reject, exact PID set + `/proc/PID/exe`, conditional preflight failures, rollback stop before replace, canary cleanup guard, inherited backend `UnsetEnvironment`, EXIT/INT 130/TERM 143. User Go files and `?? .cursor/` untouched.
 
-- **Prior local ALL_PASS (2026-12-05, this Mac):** pre-fix script. Not evidence for later revisions.
-- **Previous fix stage:** regressions added unrun.
-- **This stage:** no local test, bash -n, lint, format, install, or build.
-- PR job `ops-kr01-fork-release` in `pr-test-build.yml` is preserved (pull_request, not `bot/release-pr`).
-- New manual workflow `.github/workflows/ops-kr01-release-tempdir.yml`: `workflow_dispatch` input `tempdir_token` must be `tempdir-mocked-only`; `run-name` `kr01-ops-tempdir <token> <run_id>`; Ubuntu temp-dir mocks only; no secrets/SSH/restarts.
+## CI commands (UNRUN this stage)
 
-## Git facts for parent API publish (no local commit/hook)
+```bash
+bash ops/kr01-fork-release/tests/cpa-kr01-release-test.sh
+```
 
-- Default branch: `main` (`origin/HEAD` → `refs/heads/main`).
-- Local HEAD: `2bc55662c2f1d38ffd1411fee3d9823949c89d25` (branch `main`).
-- Local `origin/main`: `00caed26dd9199c17b8bd5ae14c31a2b6e621135`.
-- Remote `HEAD` at last ls-remote: `d935a5633819b9d577ad4043e38ae05e11383a19`.
-- `core.hooksPath` = `/Users/karlchow/Desktop/code/CLIProxyAPI/.git/hooks`.
-- Native hooks: **sample files only** (`*.sample`). No executable non-sample hook. No hook edits this stage.
-- `?? .cursor/` preserved. AGENTS.md still requires `gofmt` after Go changes (none here), no Docker, no translator-only edits.
+PR job: `.github/workflows/pr-test-build.yml` job `ops-kr01-fork-release` (pull_request, skip `bot/release-pr`). Manual: `.github/workflows/ops-kr01-release-tempdir.yml` with `tempdir_token=tempdir-mocked-only`.
 
-## Remaining limitations
+## Remaining production risks
 
-- `wait_ready` / owned stop need real `ss` and `systemctl --user` on kr01; temp-dir tests cover parse/sha/errexit, not a live systemd PID.
-- `/proc/PID/exe` is Linux-only (kr01 and Ubuntu CI).
-- `/v1/models` HTTP still unapproved.
-- Guard rollback on SIGKILL cannot run.
-- Parent still must set `CPA_KR01_EXECUTE=I_REVIEWED_AND_RELEASE_THIS_STEP` on kr01 after review.
+- Plan/status remote probe still uses unbounded `ss`/`systemctl` (read-only).
+- SIGKILL cannot run EXIT rollback/canary cleanup.
+- Tempdir CLI still cannot execute the aarch64 binary or download the pin tarball; start/ready of the real unit is kr01-only.
+- `/v1/models` remains unapproved.
+- Parent must API-publish, wait for GitHub CI on the new head, then authorize `CPA_KR01_EXECUTE` on kr01. No host upload/deploy/restart in this stage.

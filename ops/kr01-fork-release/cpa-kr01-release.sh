@@ -185,7 +185,13 @@ cmd_canary() {
   cpa_kr01_write_canary_unit "$CPA_KR01_CANARY_UNIT_PATH"
   cpa_kr01_user_systemctl daemon-reload
   CPA_KR01_CANARY_GUARD=1
-  cpa_kr01_user_systemctl start "${CPA_KR01_CANARY_UNIT}"
+  if ! cpa_kr01_user_systemctl start "${CPA_KR01_CANARY_UNIT}"; then
+    if ! cpa_kr01_stop_owned_canary; then
+      cpa_kr01_die "canary start failed and owned stop failed"
+    fi
+    CPA_KR01_CANARY_GUARD=0
+    cpa_kr01_die "canary start failed; owned unit stopped"
+  fi
   if ! cpa_kr01_wait_ready "127.0.0.1" "$CPA_KR01_CANARY_PORT" "$CPA_KR01_CANARY_UNIT" "$CPA_KR01_CANARY_BIN"; then
     if ! cpa_kr01_stop_owned_canary; then
       cpa_kr01_die "canary readiness failed and owned stop failed"
