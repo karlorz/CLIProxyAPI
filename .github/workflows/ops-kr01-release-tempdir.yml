@@ -1,0 +1,28 @@
+name: ops-kr01-release-tempdir
+
+run-name: kr01-ops-tempdir ${{ inputs.correlation }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tempdir_token:
+        description: Must equal tempdir-mocked-only. Ubuntu temp-dir mocked tests only. Never production deploy, secrets, SSH, or restarts.
+        required: true
+        type: string
+      correlation:
+        description: Unique dispatch reference for this mocked-test run.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  tempdir-mocked:
+    if: github.event.inputs.tempdir_token == 'tempdir-mocked-only'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Temp-dir mocked kr01 release tooling tests
+        run: bash ops/kr01-fork-release/tests/cpa-kr01-release-test.sh
