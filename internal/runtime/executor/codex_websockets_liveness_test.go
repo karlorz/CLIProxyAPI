@@ -289,10 +289,12 @@ func TestCodexWebsocketRawConnRenewsDeadlineOnPing(t *testing.T) {
 	}
 }
 
-func TestCodexWebsocketCompletedIdleSessionExpiresDespitePing(t *testing.T) {
+func TestCodexWebsocketCompletedIdleSessionExpiresWithoutDownstreamDisconnect(t *testing.T) {
 	serverConnCh := make(chan *websocket.Conn, 1)
+	upstreamClosedCh := make(chan struct{})
 	pongCh := make(chan string, 4)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(upstreamClosedCh)
 		conn, errUpgrade := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 		if errUpgrade != nil {
 			t.Errorf("upgrade: %v", errUpgrade)
@@ -364,10 +366,20 @@ func TestCodexWebsocketCompletedIdleSessionExpiresDespitePing(t *testing.T) {
 	}
 
 	select {
-	case errDisc := <-sess.upstreamDisconnectCh:
-		assertTimeoutErr(t, errDisc)
+	case <-upstreamClosedCh:
 	case <-time.After(1500 * time.Millisecond):
 		t.Fatal("completed idle session was kept alive past its deadline by upstream ping")
+	}
+	select {
+	case errDisc := <-sess.upstreamDisconnectCh:
+		t.Fatalf("idle upstream expiry notified the downstream socket: %v", errDisc)
+	default:
+	}
+	sess.connMu.Lock()
+	currentConn := sess.conn
+	sess.connMu.Unlock()
+	if currentConn != nil {
+		t.Fatal("idle upstream connection was not invalidated")
 	}
 }
 
@@ -1114,10 +1126,12 @@ func TestCodexWebsocketUnsolicitedPongHeartbeatRespectsTurnState(t *testing.T) {
 		sess.clearActive(client, readCh)
 	})
 
-	t.Run("idle_session_expires_despite_unsolicited_pong", func(t *testing.T) {
+	t.Run("idle_session_expires_without_downstream_disconnect", func(t *testing.T) {
 		serverConnCh := make(chan *websocket.Conn, 1)
+		upstreamClosedCh := make(chan struct{})
 		pongCh := make(chan string, 4)
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(upstreamClosedCh)
 			conn, errUpgrade := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 			if errUpgrade != nil {
 				t.Errorf("upgrade: %v", errUpgrade)
@@ -1184,10 +1198,20 @@ func TestCodexWebsocketUnsolicitedPongHeartbeatRespectsTurnState(t *testing.T) {
 		}
 
 		select {
-		case errDisc := <-sess.upstreamDisconnectCh:
-			assertTimeoutErr(t, errDisc)
+		case <-upstreamClosedCh:
 		case <-time.After(1500 * time.Millisecond):
 			t.Fatal("completed idle session was kept alive past its deadline by unsolicited pong")
+		}
+		select {
+		case errDisc := <-sess.upstreamDisconnectCh:
+			t.Fatalf("idle upstream expiry notified the downstream socket: %v", errDisc)
+		default:
+		}
+		sess.connMu.Lock()
+		currentConn := sess.conn
+		sess.connMu.Unlock()
+		if currentConn != nil {
+			t.Fatal("idle upstream connection was not invalidated")
 		}
 	})
 }

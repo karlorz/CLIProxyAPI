@@ -3,7 +3,9 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -901,7 +903,19 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 				errRead = codexWebsocketTurnTransportError(errRead)
 			}
 			sess.markTerminalError(conn, errRead)
+			ch, done := sess.activeForConn(conn)
+			lastEvent := sess.getLastEventType(conn)
+			var netErr net.Error
+			readTimeout := errors.As(errRead, &netErr) && netErr.Timeout()
+			completedIdleTimeout := ch == nil &&
+				(lastEvent == "response.completed" || lastEvent == "response.done") &&
+				readTimeout
 			invalidate := func() {
+				if completedIdleTimeout {
+					// A completed idle session reconnects on the next turn; keep its downstream socket open.
+					e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "upstream_disconnected", errRead)
+					return
+				}
 				e.invalidateUpstreamConn(sess, conn, "upstream_disconnected", errRead)
 			}
 			invalidated := false
@@ -911,7 +925,6 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 				invalidate()
 				invalidated = true
 			}
-			ch, done := sess.activeForConn(conn)
 			if ch != nil {
 				invalidated = sendTerminalWebsocketRead(ch, done, codexWebsocketRead{conn: conn, err: errRead}, invalidate)
 				if sess.clearActive(conn, ch) {
