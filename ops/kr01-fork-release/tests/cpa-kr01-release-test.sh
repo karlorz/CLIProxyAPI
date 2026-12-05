@@ -630,6 +630,7 @@ for a in "$@"; do
       ;;
     stop)
       if [ -n "${CPA_KR01_TEST_STOP_FAIL:-}" ] && [ -f "${CPA_KR01_TEST_STOP_FAIL}" ]; then
+        printf 'stop\n' >> "${CPA_KR01_TEST_STOP_FAIL}.invoked"
         exit 1
       fi
       exit 0
@@ -876,6 +877,31 @@ exec /usr/bin/uname "$@"
 EOF
 chmod 0755 "$fake/uname"
 
+cpa_kr01_test_clear_derived_paths() {
+  unset CPA_KR01_LIVE_DIR CPA_KR01_CANARY_DIR CPA_KR01_OPS_DIR \
+    CPA_KR01_LOCK_PATH CPA_KR01_CACHE_DIR CPA_KR01_ROLLBACK_DIR \
+    CPA_KR01_STATE_DIR CPA_KR01_RUNBOOK_ARCHIVE_DIR CPA_KR01_LIVE_BIN \
+    CPA_KR01_CANARY_BIN CPA_KR01_USER_UNIT_DIR CPA_KR01_INSTALLER_PATH \
+    CPA_KR01_CANARY_OWNED_MARKER CPA_KR01_LIVE_UNIT_PATH \
+    CPA_KR01_LIVE_DROPIN_PATH CPA_KR01_CANARY_UNIT_PATH \
+    CPA_KR01_RECORDED_BIN_SHA CPA_KR01_EXAMPLE_CACHE
+}
+
+cpa_kr01_test_bind_cli_paths() {
+  export CPA_KR01_ROOT="$cli_root" HOME="$cli_home"
+  cpa_kr01_test_clear_derived_paths
+  cpa_kr01_paths_init
+  export CPA_KR01_ROOT HOME \
+    CPA_KR01_LIVE_DIR CPA_KR01_CANARY_DIR CPA_KR01_OPS_DIR \
+    CPA_KR01_LOCK_PATH CPA_KR01_CACHE_DIR CPA_KR01_ROLLBACK_DIR \
+    CPA_KR01_STATE_DIR CPA_KR01_RUNBOOK_ARCHIVE_DIR CPA_KR01_LIVE_BIN \
+    CPA_KR01_CANARY_BIN CPA_KR01_CANARY_BIN_NAME \
+    CPA_KR01_USER_UNIT_DIR CPA_KR01_INSTALLER_PATH \
+    CPA_KR01_CANARY_OWNED_MARKER CPA_KR01_LIVE_UNIT_PATH \
+    CPA_KR01_LIVE_DROPIN_PATH CPA_KR01_CANARY_UNIT_PATH \
+    CPA_KR01_RECORDED_BIN_SHA CPA_KR01_EXAMPLE_CACHE
+}
+
 cli_env() {
   env \
     PATH="$fake:$PATH" \
@@ -892,9 +918,13 @@ cli_env() {
     "$@"
 }
 
-cpa_kr01_paths_init
-export CPA_KR01_ROOT="$cli_root" HOME="$cli_home"
-cpa_kr01_paths_init
+cpa_kr01_test_bind_cli_paths
+expected_state="$cli_root/cliproxyapi-ops/state"
+if [[ "$CPA_KR01_STATE_DIR" == "$expected_state" ]]; then
+  pass "library state dir is cli-root derived"
+else
+  fail "library state dir is cli-root derived [$CPA_KR01_STATE_DIR]"
+fi
 mkdir -p "$CPA_KR01_LIVE_DIR" "$CPA_KR01_CANARY_DIR" "$CPA_KR01_STATE_DIR" \
   "$(dirname "$CPA_KR01_LIVE_UNIT_PATH")" "$(dirname "$CPA_KR01_LIVE_DROPIN_PATH")"
 write_elf "$CPA_KR01_LIVE_BIN" 183
@@ -927,20 +957,41 @@ else
 fi
 PATH="$fake:$PATH" cpa_kr01_snapshot_live_metadata "${CPA_KR01_STATE_DIR}/live-at-canary.json" >/dev/null
 cpa_kr01_write_canary_ok "${CPA_KR01_STATE_DIR}/canary-ok" "$(cpa_kr01_sha256 "$CPA_KR01_CANARY_BIN")"
+if [[ -f "${expected_state}/live-at-canary.json" ]]; then
+  pass "promote snapshot exists at child state path"
+else
+  fail "promote snapshot exists at child state path"
+fi
+if ( PATH="$fake:$PATH" cpa_kr01_require_canary_ok ) >/dev/null 2>&1; then
+  pass "canary-ok valid before promote"
+else
+  fail "canary-ok valid before promote"
+fi
 touch "$TMP/cli-stop-fail"
+rm -f "$TMP/cli-stop-fail.invoked"
 if cli_env CPA_KR01_TEST_STOP_FAIL="$TMP/cli-stop-fail" bash "${ROOT}/cpa-kr01-release.sh" promote >"$TMP/cli-promote.out" 2>"$TMP/cli-promote.err"; then
   fail "CLI promote stop failure does not replace live binary"
 else
+  live_sha_after="$(cpa_kr01_sha256 "$CPA_KR01_LIVE_BIN")"
   if grep -qi 'permission denied' "$TMP/cli-promote.err"; then
     fail "CLI promote permission denied"
-  elif [[ "$(cpa_kr01_sha256 "$CPA_KR01_LIVE_BIN")" == "$live_sha_before" ]] && grep -q 'live stop failed' "$TMP/cli-promote.err"; then
+  elif [[ ! -f "$TMP/cli-stop-fail.invoked" ]]; then
+    fail "CLI promote stop mock was invoked [err=$(tr '\n' ' ' <"$TMP/cli-promote.err")]"
+  elif [[ "$live_sha_after" == "$live_sha_before" && "$live_sha_before" =~ ^[0-9a-f]{64}$ ]] && grep -q 'live stop failed' "$TMP/cli-promote.err"; then
     pass "CLI promote stop failure does not replace live binary"
   else
     fail "CLI promote stop failure does not replace live binary [err=$(tr '\n' ' ' <"$TMP/cli-promote.err")]"
   fi
 fi
-rm -f "$TMP/cli-stop-fail"
+rm -f "$TMP/cli-stop-fail" "$TMP/cli-stop-fail.invoked"
 
+# Isolated INT fixture: production does not delete a proven canary-ok before live wait_ready.
+rm -f "${CPA_KR01_STATE_DIR}/canary-ok" "$CPA_KR01_CANARY_OWNED_MARKER"
+if [[ ! -f "${CPA_KR01_STATE_DIR}/canary-ok" ]]; then
+  pass "INT baseline has no canary-ok"
+else
+  fail "INT baseline has no canary-ok"
+fi
 PATH="$fake:$PATH" HOME="$cli_home" CPA_KR01_ROOT="$cli_root" \
   CPA_KR01_TEST_FIXTURE_ROOT="$fixture" \
   python3 - "$ROOT" "$TMP/cli-int.out" "$TMP/cli-int.err" "$TMP/cli-int.rc" <<'PY'
@@ -952,21 +1003,41 @@ env["CPA_KR01_PIN_MACHINE_ID"] = "test-machine"
 env["CPA_KR01_READY_TRIES"] = "40"
 env["CPA_KR01_READY_DELAY_MS"] = "200"
 env["CPA_KR01_TEST_MAINPID"] = "0"
-with open(out_path, "w") as out, open(err_path, "w") as err:
-    proc = subprocess.Popen(
-        ["bash", os.path.join(script_root, "cpa-kr01-release.sh"), "canary"],
-        stdout=out,
-        stderr=err,
-        env=env,
-        start_new_session=True,
-    )
-    time.sleep(0.3)
-    proc.send_signal(signal.SIGINT)
-    try:
-        rc = proc.wait(timeout=8)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        rc = 124
+proc = None
+rc = 124
+try:
+    with open(out_path, "w") as out, open(err_path, "w") as err:
+        proc = subprocess.Popen(
+            ["bash", os.path.join(script_root, "cpa-kr01-release.sh"), "canary"],
+            stdout=out,
+            stderr=err,
+            env=env,
+            start_new_session=True,
+        )
+        time.sleep(0.3)
+        os.killpg(proc.pid, signal.SIGINT)
+        try:
+            rc = proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            rc = 124
+finally:
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
 open(rc_path, "w").write(str(rc))
 PY
 cli_code="$(cat "$TMP/cli-int.rc")"
@@ -976,9 +1047,9 @@ else
   fail "CLI INT during live wait_ready exits 130 [code=$cli_code err=$(tr '\n' ' ' <"$TMP/cli-int.err")]"
 fi
 if [[ ! -f "${CPA_KR01_STATE_DIR}/canary-ok" ]]; then
-  pass "CLI INT does not leave canary-ok"
+  pass "CLI INT run created no canary-ok"
 else
-  fail "CLI INT does not leave canary-ok"
+  fail "CLI INT run created no canary-ok"
 fi
 
 # Fail-closed unit state / timeout regressions.
