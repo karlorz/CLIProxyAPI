@@ -228,10 +228,10 @@ save_rollback_snapshot() {
   if [[ -f "${CPA_KR01_LIVE_DIR}/config.yaml" ]]; then
     cpa_kr01_copy_file_mode "${CPA_KR01_LIVE_DIR}/config.yaml" "${dest}/config.yaml" 0600
   fi
-  cpa_kr01_snapshot_live_metadata "${dest}/metadata.json"
+  cpa_kr01_snapshot_live_metadata "${dest}/metadata.json" >/dev/null
   printf '%s\n' "$dest" >"${CPA_KR01_STATE_DIR}/latest-rollback"
   chmod 0600 "${CPA_KR01_STATE_DIR}/latest-rollback"
-  echo "$dest"
+  printf '%s\n' "$dest"
 }
 
 cmd_promote() {

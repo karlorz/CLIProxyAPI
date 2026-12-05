@@ -967,6 +967,21 @@ if ( PATH="$fake:$PATH" cpa_kr01_require_canary_ok ) >/dev/null 2>&1; then
 else
   fail "canary-ok valid before promote"
 fi
+eval "$(sed -n '/^save_rollback_snapshot() {/,/^}$/p' "${ROOT}/cpa-kr01-release.sh")"
+mkdir -p "$CPA_KR01_ROLLBACK_DIR" "$CPA_KR01_STATE_DIR"
+snap_out="$(PATH="$fake:$PATH" save_rollback_snapshot)"
+snap_lines="$(printf '%s\n' "$snap_out" | sed '/^$/d' | wc -l | tr -d ' ')"
+if [[ "$snap_lines" == "1" && -d "$snap_out" && -f "$snap_out/metadata.json" && -f "$snap_out/cli-proxy-api" ]]; then
+  snap_meta_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("binary_sha256") or "")' "$snap_out/metadata.json")"
+  snap_bin_sha="$(cpa_kr01_sha256 "$snap_out/cli-proxy-api")"
+  if [[ "$snap_meta_sha" == "$snap_bin_sha" && -n "$snap_meta_sha" ]]; then
+    pass "save_rollback_snapshot stdout is one dest with matching metadata and binary"
+  else
+    fail "save_rollback_snapshot stdout is one dest with matching metadata and binary"
+  fi
+else
+  fail "save_rollback_snapshot stdout is one dest with matching metadata and binary [out=$(printf '%s' "$snap_out" | tr '\n' '|')]"
+fi
 touch "$TMP/cli-stop-fail"
 rm -f "$TMP/cli-stop-fail.invoked"
 if cli_env CPA_KR01_TEST_STOP_FAIL="$TMP/cli-stop-fail" bash "${ROOT}/cpa-kr01-release.sh" promote >"$TMP/cli-promote.out" 2>"$TMP/cli-promote.err"; then
