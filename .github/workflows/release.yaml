@@ -19,14 +19,42 @@ env:
   GO_VERSION: '1.26.10'
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
 
+concurrency:
+  group: fork-release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   prepare-release:
     runs-on: ubuntu-latest
+    outputs:
+      source_sha: ${{ steps.source.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           fetch-tags: true
+      - name: Resolve exact current source
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]
+          git fetch origin main --tags
+          source_sha="$(git rev-parse "${RELEASE_TAG}^{commit}")"
+          test "$source_sha" = "$(git rev-parse origin/main)"
+          git checkout --detach "$source_sha"
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test and compile exact release source
+        run: |
+          go test ./...
+          go build -o /tmp/cpa-release-compile ./cmd/server
+          bash ops/kr01-fork-release/tests/cpa-kr01-release-test.sh
+          python3 -m unittest discover -s ops/kr01-fork-release/tests -p 'test_*.py' -v
+          git diff --exit-code
       - name: Create release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -54,7 +82,8 @@ jobs:
           EOF
 
           git fetch --force --tags
-          git checkout "${RELEASE_TAG}"
+          git checkout --detach "${RELEASE_TAG}"
+          test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.source_sha }}"
           previous_tag=""
           if previous_tag_value="$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null)"; then
             previous_tag="$previous_tag_value"
@@ -92,32 +121,12 @@ jobs:
             cat "$changelog_notes_file"
           } > "$updated_notes_file"
 
-          create_or_edit_release() {
-            local attempt=0
-            local max=6
-            local delay=5
-            while true; do
-              attempt=$((attempt + 1))
-              if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-                if gh release edit "$RELEASE_TAG" --title "$RELEASE_TAG" --notes-file "$updated_notes_file"; then
-                  return 0
-                fi
-              elif gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --notes-file "$updated_notes_file"; then
-                return 0
-              fi
-              if [ "$attempt" -ge "$max" ]; then
-                echo "failed to create or edit release ${RELEASE_TAG} after ${max} attempts" >&2
-                return 1
-              fi
-              echo "GitHub release API failed (attempt ${attempt}/${max}); retrying in ${delay}s" >&2
-              sleep "$delay"
-              delay=$((delay * 2))
-              if [ "$delay" -gt 40 ]; then
-                delay=40
-              fi
-            done
-          }
-          create_or_edit_release
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo 'Existing release requires operator review; assets are never overwritten.' >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --draft --verify-tag --title "$RELEASE_TAG" --notes-file "$updated_notes_file"
+
 
   build-hosted:
     name: build ${{ matrix.target }}
@@ -159,14 +168,12 @@ jobs:
         shell: bash
         run: |
           git fetch --force --tags
-          git checkout "${RELEASE_TAG}"
+          git checkout --detach "${RELEASE_TAG}"
+          test "$(git rev-parse HEAD)" = "${{ needs.prepare-release.outputs.source_sha }}"
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - name: Refresh models catalog
-        shell: bash
-        run: bash .github/scripts/refresh-model-catalogs.sh
       - uses: actions/cache@v4
         with:
           path: |
@@ -181,7 +188,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
-          echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Build archive
         shell: bash
@@ -231,36 +238,7 @@ jobs:
             printf '%s\n' "${assets[@]}" >&2
             exit 1
           fi
-          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-      - name: Refresh release checksums
-        continue-on-error: true
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "$tmp_dir"' EXIT
-          gh release download "$RELEASE_TAG" \
-            --pattern 'CLIProxyAPI_*.tar.gz' \
-            --pattern 'CLIProxyAPI_*.zip' \
-            --dir "$tmp_dir" \
-            --clobber
-          (
-            cd "$tmp_dir"
-            shopt -s nullglob
-            archives=(CLIProxyAPI_*.tar.gz CLIProxyAPI_*.zip)
-            if [[ ${#archives[@]} -eq 0 ]]; then
-              echo "No release archives found"
-              exit 0
-            fi
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${archives[@]}" | sort -k2 > checksums.txt
-            else
-              shasum -a 256 "${archives[@]}" | sort -k2 > checksums.txt
-            fi
-          )
-          gh release upload "$RELEASE_TAG" "$tmp_dir/checksums.txt" --clobber
+          gh release upload "$RELEASE_TAG" "${assets[@]}"
 
   build-linux-glibc:
     name: build linux-${{ matrix.goarch }} glibc
@@ -288,20 +266,18 @@ jobs:
         shell: bash
         run: |
           git fetch --force --tags
-          git checkout "${RELEASE_TAG}"
+          git checkout --detach "${RELEASE_TAG}"
+          test "$(git rev-parse HEAD)" = "${{ needs.prepare-release.outputs.source_sha }}"
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - name: Refresh models catalog
-        shell: bash
-        run: bash .github/scripts/refresh-model-catalogs.sh
       - name: Generate Build Metadata
         shell: bash
         run: |
           set -euo pipefail
           echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
-          echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Build archive
         shell: bash
@@ -369,36 +345,7 @@ jobs:
             printf '%s\n' "${assets[@]}" >&2
             exit 1
           fi
-          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-      - name: Refresh release checksums
-        continue-on-error: true
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "$tmp_dir"' EXIT
-          gh release download "$RELEASE_TAG" \
-            --pattern 'CLIProxyAPI_*.tar.gz' \
-            --pattern 'CLIProxyAPI_*.zip' \
-            --dir "$tmp_dir" \
-            --clobber
-          (
-            cd "$tmp_dir"
-            shopt -s nullglob
-            archives=(CLIProxyAPI_*.tar.gz CLIProxyAPI_*.zip)
-            if [[ ${#archives[@]} -eq 0 ]]; then
-              echo "No release archives found"
-              exit 0
-            fi
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${archives[@]}" | sort -k2 > checksums.txt
-            else
-              shasum -a 256 "${archives[@]}" | sort -k2 > checksums.txt
-            fi
-          )
-          gh release upload "$RELEASE_TAG" "$tmp_dir/checksums.txt" --clobber
+          gh release upload "$RELEASE_TAG" "${assets[@]}"
 
   build-linux-no-plugin:
     name: build linux-${{ matrix.goarch }} no-plugin
@@ -422,14 +369,12 @@ jobs:
         shell: bash
         run: |
           git fetch --force --tags
-          git checkout "${RELEASE_TAG}"
+          git checkout --detach "${RELEASE_TAG}"
+          test "$(git rev-parse HEAD)" = "${{ needs.prepare-release.outputs.source_sha }}"
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - name: Refresh models catalog
-        shell: bash
-        run: bash .github/scripts/refresh-model-catalogs.sh
       - uses: actions/cache@v4
         with:
           path: |
@@ -444,7 +389,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
-          echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Build archive
         shell: bash
@@ -490,36 +435,7 @@ jobs:
             printf '%s\n' "${assets[@]}" >&2
             exit 1
           fi
-          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-      - name: Refresh release checksums
-        continue-on-error: true
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "$tmp_dir"' EXIT
-          gh release download "$RELEASE_TAG" \
-            --pattern 'CLIProxyAPI_*.tar.gz' \
-            --pattern 'CLIProxyAPI_*.zip' \
-            --dir "$tmp_dir" \
-            --clobber
-          (
-            cd "$tmp_dir"
-            shopt -s nullglob
-            archives=(CLIProxyAPI_*.tar.gz CLIProxyAPI_*.zip)
-            if [[ ${#archives[@]} -eq 0 ]]; then
-              echo "No release archives found"
-              exit 0
-            fi
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${archives[@]}" | sort -k2 > checksums.txt
-            else
-              shasum -a 256 "${archives[@]}" | sort -k2 > checksums.txt
-            fi
-          )
-          gh release upload "$RELEASE_TAG" "$tmp_dir/checksums.txt" --clobber
+          gh release upload "$RELEASE_TAG" "${assets[@]}"
 
   build-freebsd:
     name: build ${{ matrix.target }}
@@ -551,13 +467,12 @@ jobs:
       - name: Checkout release tag
         run: |
           git fetch --force --tags origin
-          git checkout "${RELEASE_TAG}"
+          git checkout --detach "${RELEASE_TAG}"
+          test "$(git rev-parse HEAD)" = "${{ needs.prepare-release.outputs.source_sha }}"
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - name: Refresh models catalog
-        run: bash .github/scripts/refresh-model-catalogs.sh
       - uses: actions/cache@v4
         with:
           path: |
@@ -572,7 +487,7 @@ jobs:
         run: |
           set -euo pipefail
           release_version="${RELEASE_TAG#v}"
-          commit="$(git rev-parse --short HEAD)"
+          commit="$(git rev-parse HEAD)"
           build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "RELEASE_VERSION=$release_version" >> "$GITHUB_ENV"
           echo "COMMIT=$commit" >> "$GITHUB_ENV"
@@ -693,40 +608,10 @@ jobs:
             printf '%s\n' "${assets[@]}" >&2
             exit 1
           fi
-          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-      - name: Refresh release checksums
-        continue-on-error: true
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "$tmp_dir"' EXIT
-          gh release download "$RELEASE_TAG" \
-            --pattern 'CLIProxyAPI_*.tar.gz' \
-            --pattern 'CLIProxyAPI_*.zip' \
-            --dir "$tmp_dir" \
-            --clobber
-          (
-            cd "$tmp_dir"
-            shopt -s nullglob
-            archives=(CLIProxyAPI_*.tar.gz CLIProxyAPI_*.zip)
-            if [[ ${#archives[@]} -eq 0 ]]; then
-              echo "No release archives found"
-              exit 0
-            fi
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${archives[@]}" | sort -k2 > checksums.txt
-            else
-              shasum -a 256 "${archives[@]}" | sort -k2 > checksums.txt
-            fi
-          )
-          gh release upload "$RELEASE_TAG" "$tmp_dir/checksums.txt" --clobber
+          gh release upload "$RELEASE_TAG" "${assets[@]}"
 
   publish-checksums:
     runs-on: ubuntu-latest
-    if: ${{ always() && needs.prepare-release.result == 'success' }}
     needs:
       - prepare-release
       - build-hosted
@@ -734,11 +619,14 @@ jobs:
       - build-linux-no-plugin
       - build-freebsd
     steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare-release.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-          if-no-files-found: ignore
       - name: Publish final checksums
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -750,7 +638,15 @@ jobs:
           archives=(CLIProxyAPI_*.tar.gz CLIProxyAPI_*.zip)
           if [[ ${#archives[@]} -eq 0 ]]; then
             echo "No release archives found"
-            exit 0
+            exit 1
           fi
           sha256sum "${archives[@]}" | sort -k2 > checksums.txt
-          gh release upload "$RELEASE_TAG" checksums.txt --clobber
+          gh release upload "$RELEASE_TAG" checksums.txt
+      - name: Bind complete assets to tested source and release run
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.prepare-release.outputs.source_sha }}
+        run: |
+          python3 ops/kr01-fork-release/pipeline.py publish
+          gh release upload "$RELEASE_TAG" dist/kr01-manifest.json
+          gh release edit "$RELEASE_TAG" --draft=false --latest

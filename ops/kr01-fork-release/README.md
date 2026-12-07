@@ -1,5 +1,7 @@
 # kr01 canary-then-promote (selected tag v8.1.15-0)
 
+For the prepared, disabled-by-default single-live automatic pipeline, see [PIPELINE.md](PIPELINE.md). This document retains the reviewed legacy operator path and its regression contract.
+
 Guarded host upgrade for `karlorz/CLIProxyAPI` tag **v8.1.15-0** on kr01. Live unit is user systemd `cliproxyapi.service` on `127.0.0.1:8317`. Canary uses a separate tree, binary name `cpa-canary`, and `127.0.0.1:8318`. Do not run `cliproxyapi-installer upgrade`.
 
 ## Operator flow (after parent review and green GitHub CI)

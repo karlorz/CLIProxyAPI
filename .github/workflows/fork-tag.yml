@@ -97,7 +97,8 @@ jobs:
           target_sha="${{ steps.resolve_release.outputs.target_sha }}"
 
           if git rev-parse -q --verify "refs/tags/${release_tag}" >/dev/null; then
-            echo "Tag already exists: ${release_tag}"
+            test "$(git rev-parse "${release_tag}^{commit}")" = "$(git rev-parse "${target_sha}^{commit}")"
+            echo "Tag already exists at requested source: ${release_tag}"
             echo "created_new_tag=false" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -110,7 +111,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow run release.yaml \
+          gh workflow run release.yaml --ref main \
             --repo "${GITHUB_REPOSITORY}" \
             -f release_tag="${{ steps.resolve_release.outputs.release_tag }}"
 
