@@ -2,6 +2,7 @@ name: pr-test-build
 
 on:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,8 +26,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Refresh models catalog
-        run: bash .github/scripts/refresh-model-catalogs.sh
+      - name: Check Go formatting
+        run: test -z "$(gofmt -l test/workflows/fork_maintenance_pipeline_test.go test/workflows/agents_md_guard_test.go)"
+      - name: Test exact source
+        run: go test ./...
       - name: Build
         run: |
           go build -o test-output ./cmd/server
@@ -39,3 +42,24 @@ jobs:
         run: |
           go build -o test-output-solaris ./cmd/server
           rm -f test-output-solaris
+
+  ops-kr01-fork-release:
+    if: github.head_ref != 'bot/release-pr'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Unit tests for kr01 guarded release tooling
+        run: bash ops/kr01-fork-release/tests/cpa-kr01-release-test.sh
+      - name: Pipeline transaction and provenance regressions
+        run: python3 -m unittest discover -s ops/kr01-fork-release/tests -p 'test_*.py' -v
+      - name: Read-only PR guard contract and decision regressions
+        run: go test ./test/workflows -run TestAgentsMDGuard -count=1
+      - name: Check workflow syntax
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.11
+          "$(go env GOPATH)/bin/actionlint" -shellcheck= -pyflakes=
