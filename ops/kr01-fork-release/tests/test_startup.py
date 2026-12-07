@@ -149,6 +149,16 @@ if s.get('canary', False):
         self.assertEqual(state["starts"], 1)
         self.assertEqual(self.processes(), [(self.pid, str(self.binary))])
 
+    def test_legacy_helpers_receive_user_bus_environment(self):
+        seen = {}
+        def capture(args, **kwargs):
+            seen.update(kwargs["env"])
+            return subprocess.CompletedProcess(args, 0)
+        with patch.object(live.subprocess, "run", side_effect=capture):
+            self.tx.legacy("true")
+        self.assertEqual(seen["XDG_RUNTIME_DIR"], "/run/user/0")
+        self.assertEqual(seen["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/0/bus")
+
     def test_readiness_timeout_stops_before_final_identity(self):
         self.configure(mode="timeout")
         with patch.object(live, "processes") as final_processes:

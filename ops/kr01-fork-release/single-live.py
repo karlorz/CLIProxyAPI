@@ -100,9 +100,11 @@ class Transaction:
 
     def legacy(self, expression):
         script = 'source "$1"; cpa_kr01_paths_init; ' + expression
+        runtime = "/run/user/0"
         subprocess.run(["bash", "-euc", script, "pipeline", str(self.bundle / "legacy.inc.sh")],
                        check=True, timeout=180,
-                       env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root"})
+                       env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root",
+                            "XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"})
 
     def single(self):
         self.legacy('cpa_kr01_refuse_active_system_unit; cpa_kr01_port_free 127.0.0.1 8318; '
