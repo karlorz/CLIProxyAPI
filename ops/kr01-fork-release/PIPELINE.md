@@ -50,6 +50,12 @@ See [ORCA-PROMPT.md](ORCA-PROMPT.md) for the proposed prompt/precheck, independe
 5. Inspect existing ops/state/rollbacks directories, lock, fixed user unit, baseline binary/version/health, one live process, inactive system unit and free8318. Resolve unknown receipt/lock states through attended recovery; automatic code never clears them.
 6. Coordinator updates the existing routine/precheck after review and authorizes the one process-local enable variable only when production acceptance is ready. Missing/false gate remains report-only. An active transaction owns completion or rollback even if future runs are disabled.
 
+## Read-only AGENTS.md guard bootstrap
+
+Owner selected a fail-only `pull_request` guard. Its sole token permission is `pull-requests: read`; it runs inline GitHub API logic with no checkout, comments, close operation, production secrets or policy change. Paginated base-repository PR file inspection checks current and previous filenames, including nested AGENTS.md deletion/rename, and fails closed for incomplete/duplicate listings or head/base movement during inspection. More than GitHub's file-list cap is refused through total-count comparison.
+
+The restricted `pull_request_target` definition on current main can still produce its old zero-job startup failure until the replacement reaches the trusted base. Branch syntax/contract tests establish the replacement's logic; actual new guard execution must be observed before claiming the bootstrap resolved. Parent must inspect and separately authorize any merge/bootstrap, with required-check configuration unchanged.
+
 ## Validation and limits
 
 All validation runs exclusively in GitHub CI. Read-only local Git/SSH/source inspection supports implementation. New tests use fake GitHub responses and temporary host trees; unchanged legacy tests cover bounded systemd/ss parsing, locks, signal cleanup, path guards and restore failures. Real SSH execution, immutable publication, production plugins and power-loss recovery remain gated coverage. No local test/build/lint, Docker invocation, production deployment/restart or automation edit is part of this preparation.

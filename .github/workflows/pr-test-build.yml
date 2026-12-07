@@ -27,7 +27,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Check Go formatting
-        run: test -z "$(gofmt -l test/workflows/fork_maintenance_pipeline_test.go)"
+        run: test -z "$(gofmt -l test/workflows/fork_maintenance_pipeline_test.go test/workflows/agents_md_guard_test.go)"
       - name: Test exact source
         run: go test ./...
       - name: Build
@@ -57,6 +57,8 @@ jobs:
         run: bash ops/kr01-fork-release/tests/cpa-kr01-release-test.sh
       - name: Pipeline transaction and provenance regressions
         run: python3 -m unittest discover -s ops/kr01-fork-release/tests -p 'test_*.py' -v
+      - name: Read-only PR guard contract and decision regressions
+        run: go test ./test/workflows -run TestAgentsMDGuard -count=1
       - name: Check workflow syntax
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.11
