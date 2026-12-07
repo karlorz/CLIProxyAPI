@@ -26,6 +26,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Check Go formatting
+        run: test -z "$(gofmt -l test/workflows/fork_maintenance_pipeline_test.go)"
       - name: Test exact source
         run: go test ./...
       - name: Build

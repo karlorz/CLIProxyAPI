@@ -1,6 +1,9 @@
 package workflows
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -175,19 +178,42 @@ func TestForkMaintenancePipeline(t *testing.T) {
 		})
 		createRun := requireScalar(t, create, "run")
 		for _, want := range []string{
-			"create_or_edit_release",
-			"retrying in",
-			"gh release create",
-			"gh release edit",
+			`python3 .github/scripts/create-release-draft.py "$updated_notes_file"`,
+			`test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.source_sha }}"`,
 		} {
 			if !strings.Contains(createRun, want) {
 				t.Fatalf("create release missing %q:\n%s", want, createRun)
 			}
 		}
 
+		_, testFile, _, ok := runtime.Caller(0)
+		if !ok {
+			t.Fatal("runtime.Caller failed")
+		}
+		helperBytes, errRead := os.ReadFile(filepath.Join(filepath.Dir(testFile), "..", "..", ".github", "scripts", "create-release-draft.py"))
+		if errRead != nil {
+			t.Fatalf("read draft creator: %v", errRead)
+		}
+		helper := string(helperBytes)
+		for _, want := range []string{
+			"MAX_ATTEMPTS = 6", "MAX_DELAY = 40", "delay = 5", "retrying in",
+			"delay = min(delay * 2, MAX_DELAY)", "attempted_create", "cpa-draft-owner:",
+			"draft=True, prerelease=False", "existing tag must resolve to the tested source",
+			`existing.get("body") == body`, `existing.get("assets") == []`,
+			`existing.get("draft") is True`, `not existing.get("immutable")`,
+			"existing release refused; no editing or overwriting is permitted",
+		} {
+			if !strings.Contains(helper, want) {
+				t.Fatalf("draft creator missing resilience/ownership contract %q", want)
+			}
+		}
+		if strings.Contains(helper, `request("PATCH"`) || strings.Contains(helper, `request("DELETE"`) || strings.Contains(createRun, "gh release edit") {
+			t.Fatal("draft creation must preserve existing release content")
+		}
+
 		checksums := requireChild(t, requireChild(t, release, "jobs"), "publish-checksums")
-		if got := strings.Join(strings.Fields(requireScalar(t, checksums, "if")), " "); !strings.Contains(got, "needs.prepare-release.result == 'success'") {
-			t.Fatalf("publish-checksums if = %q, want prepare-release success", got)
+		if got := strings.Join(strings.Fields(requireScalar(t, checksums, "if")), " "); !strings.Contains(got, "needs.prepare-release.result == 'success'") || !strings.Contains(got, "success()") || strings.Contains(got, "always()") {
+			t.Fatalf("publish-checksums if = %q, want all dependencies and prepare-release successful", got)
 		}
 		needs := requireChild(t, checksums, "needs")
 		if needs.Kind != yaml.SequenceNode {

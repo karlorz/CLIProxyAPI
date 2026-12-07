@@ -241,7 +241,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("refresh-model-catalogs", text)
         self.assertNotIn("--clobber", text)
         self.assertNotIn("always()", text)
-        self.assertIn("--draft --verify-tag", text)
+        self.assertIn("python3 .github/scripts/create-release-draft.py", text)
         self.assertIn("--draft=false", text)
         self.assertIn("needs.prepare-release.outputs.source_sha", text)
 

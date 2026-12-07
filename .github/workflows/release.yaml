@@ -57,6 +57,7 @@ jobs:
           git diff --exit-code
       - name: Create release
         env:
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -121,11 +122,7 @@ jobs:
             cat "$changelog_notes_file"
           } > "$updated_notes_file"
 
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo 'Existing release requires operator review; assets are never overwritten.' >&2
-            exit 1
-          fi
-          gh release create "$RELEASE_TAG" --draft --verify-tag --title "$RELEASE_TAG" --notes-file "$updated_notes_file"
+          python3 .github/scripts/create-release-draft.py "$updated_notes_file"
 
 
   build-hosted:
@@ -612,6 +609,7 @@ jobs:
 
   publish-checksums:
     runs-on: ubuntu-latest
+    if: ${{ success() && needs.prepare-release.result == 'success' }}
     needs:
       - prepare-release
       - build-hosted
