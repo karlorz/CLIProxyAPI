@@ -149,6 +149,29 @@ if s.get('canary', False):
         self.assertEqual(state["starts"], 1)
         self.assertEqual(self.processes(), [(self.pid, str(self.binary))])
 
+    def legacy_env(self, runtime_env):
+        seen = {}
+        def capture(args, **kwargs):
+            seen.update(kwargs["env"])
+            return subprocess.CompletedProcess(args, 0)
+        with patch.dict(os.environ, runtime_env), patch.object(live.subprocess, "run", side_effect=capture):
+            for name in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+                if name not in runtime_env:
+                    os.environ.pop(name, None)
+            self.tx.legacy("true")
+        return seen
+
+    def test_legacy_helpers_receive_runtime_user_bus_environment(self):
+        seen = self.legacy_env({"XDG_RUNTIME_DIR": "/run/user/1234", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1234/custom"})
+        self.assertEqual(seen["XDG_RUNTIME_DIR"], "/run/user/1234")
+        self.assertEqual(seen["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1234/custom")
+
+    def test_legacy_helpers_default_user_bus_environment_from_uid(self):
+        seen = self.legacy_env({})
+        runtime = f"/run/user/{os.getuid()}"
+        self.assertEqual(seen["XDG_RUNTIME_DIR"], runtime)
+        self.assertEqual(seen["DBUS_SESSION_BUS_ADDRESS"], f"unix:path={runtime}/bus")
+
     def test_readiness_timeout_stops_before_final_identity(self):
         self.configure(mode="timeout")
         with patch.object(live, "processes") as final_processes:
