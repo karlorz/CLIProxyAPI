@@ -7,12 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Compare only; do not merge-upstream or open PRs
+        description: Compare only; do not update branches or open PRs
         type: boolean
         default: false
 
 permissions:
-  actions: write
   contents: write
   pull-requests: write
 
@@ -22,6 +21,7 @@ concurrency:
 
 env:
   BASE_BRANCH: main
+  SYNC_BRANCH: bot/upstream-sync
   UPSTREAM_BRANCH: main
   UPSTREAM_REPO_OWNER: router-for-me
   UPSTREAM_REMOTE_URL: https://github.com/router-for-me/CLIProxyAPI.git
@@ -29,11 +29,13 @@ env:
 
 jobs:
   sync-pr:
+    if: github.repository == 'karlorz/CLIProxyAPI' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          token: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
 
       - name: Configure Git identity
         run: |
@@ -42,285 +44,103 @@ jobs:
 
       - name: Configure upstream remote
         run: |
-          if git remote get-url upstream >/dev/null 2>&1; then
-            git remote set-url upstream "${UPSTREAM_REMOTE_URL}"
-          else
-            git remote add upstream "${UPSTREAM_REMOTE_URL}"
-          fi
+          git remote set-url upstream "${UPSTREAM_REMOTE_URL}" 2>/dev/null || git remote add upstream "${UPSTREAM_REMOTE_URL}"
 
-      - name: Fetch origin and upstream
+      - name: Fetch exact origin and upstream refs
         run: |
-          git fetch --force origin "${BASE_BRANCH}"
-          git fetch --force --tags upstream "${UPSTREAM_BRANCH}"
+          git fetch --force origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+          git fetch --force --tags upstream "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
 
       - id: compare
         name: Detect upstream changes
         run: |
           set -euo pipefail
-
-          origin_ref="origin/${BASE_BRANCH}"
+          base_ref="origin/${BASE_BRANCH}"
           upstream_ref="upstream/${UPSTREAM_BRANCH}"
-          ahead_count="$(git rev-list --count "${origin_ref}..${upstream_ref}")"
-          behind_count="$(git rev-list --count "${upstream_ref}..${origin_ref}")"
-          latest_upstream_tag="$(
-            git tag --merged "${upstream_ref}" --list 'v*' \
-              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-              | sort -V \
-              | tail -n 1 || true
-          )"
-
           {
-            echo "ahead_count=${ahead_count}"
-            echo "behind_count=${behind_count}"
-            echo "latest_upstream_tag=${latest_upstream_tag}"
-          } >> "${GITHUB_OUTPUT}"
+            echo "base_sha=$(git rev-parse "${base_ref}")"
+            echo "upstream_sha=$(git rev-parse "${upstream_ref}")"
+            echo "ahead_count=$(git rev-list --count "${base_ref}..${upstream_ref}")"
+            echo "behind_count=$(git rev-list --count "${upstream_ref}..${base_ref}")"
+            echo "latest_upstream_tag=$(git tag --merged "${upstream_ref}" --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          } >> "$GITHUB_OUTPUT"
 
-          if [ "${ahead_count}" -eq 0 ]; then
-            echo "has_changes=false" >> "${GITHUB_OUTPUT}"
-          else
-            echo "has_changes=true" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: No upstream changes
-        if: steps.compare.outputs.has_changes == 'false' && env.DRY_RUN != 'true'
-        run: |
-          {
-            echo "No upstream commits need syncing."
-            echo
-            echo "- Base branch: ${BASE_BRANCH}"
-            echo "- Upstream branch: upstream/${UPSTREAM_BRANCH}"
-            echo "- Fork-only commits on base: ${{ steps.compare.outputs.behind_count }}"
-            echo "- Latest upstream tag: ${{ steps.compare.outputs.latest_upstream_tag || 'none' }}"
-          } >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Dry-run compare only
+      - name: Compare-only dry run
         if: env.DRY_RUN == 'true'
+        env:
+          BASE_SHA: ${{ steps.compare.outputs.base_sha }}
+          UPSTREAM_SHA: ${{ steps.compare.outputs.upstream_sha }}
         run: |
-          {
-            echo "Dry-run: skipped merge-upstream and conflict PR writes."
-            echo
-            echo "- Base branch: ${BASE_BRANCH}"
-            echo "- Upstream branch: upstream/${UPSTREAM_BRANCH}"
-            echo "- Upstream commits not in base: ${{ steps.compare.outputs.ahead_count }}"
-            echo "- Fork-only commits on base: ${{ steps.compare.outputs.behind_count }}"
-            echo "- Latest upstream tag: ${{ steps.compare.outputs.latest_upstream_tag || 'none' }}"
-            echo "- Would sync: ${{ steps.compare.outputs.has_changes }}"
-          } >> "${GITHUB_STEP_SUMMARY}"
+          test "$(git rev-parse origin/${BASE_BRANCH})" = "$BASE_SHA"
+          test "$(git rev-parse upstream/${UPSTREAM_BRANCH})" = "$UPSTREAM_SHA"
+          echo "Compared upstream ${{ steps.compare.outputs.upstream_sha }} to base ${{ steps.compare.outputs.base_sha }}; no writes performed."
 
       - id: sync_upstream
-        name: Try automatic fork sync
-        if: steps.compare.outputs.has_changes == 'true' && env.DRY_RUN != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
+        name: Prepare same-fork merge branch
+        if: steps.compare.outputs.ahead_count != '0' && env.DRY_RUN != 'true'
         run: |
           set -euo pipefail
-
-          sync_error_file="$(mktemp)"
-
+          base_sha="${{ steps.compare.outputs.base_sha }}"
+          upstream_sha="${{ steps.compare.outputs.upstream_sha }}"
+          test "$(git rev-parse origin/${BASE_BRANCH})" = "$base_sha"
+          git checkout -B "${SYNC_BRANCH}" "$base_sha"
           set +e
-          gh api \
-            --method POST \
-            -H "Accept: application/vnd.github+json" \
-            "/repos/${GITHUB_REPOSITORY}/merge-upstream" \
-            -f branch="${BASE_BRANCH}" \
-            > sync-response.json 2>"${sync_error_file}"
-          sync_status=$?
+          git merge --no-ff --no-edit "$upstream_sha" > merge-output.txt 2>&1
+          merge_status=$?
           set -e
-
-          if [ "${sync_status}" -eq 0 ]; then
-            echo "sync_outcome=synced" >> "${GITHUB_OUTPUT}"
-            exit 0
+          if [ "$merge_status" -eq 0 ]; then
+            test "$(git rev-parse HEAD^1)" = "$base_sha"
+            test "$(git rev-parse HEAD^2)" = "$upstream_sha"
+            echo "sync_outcome=clean" >> "$GITHUB_OUTPUT"
+          else
+            grep -q '^CONFLICT' merge-output.txt || { cat merge-output.txt >&2; exit 1; }
+            test -n "$(git diff --name-only --diff-filter=U)"
+            git merge --abort
+            git push --force-with-lease origin "${base_sha}:refs/heads/${SYNC_BRANCH}"
+            echo "sync_outcome=conflict" >> "$GITHUB_OUTPUT"
           fi
-
-          # merge-upstream returns 409 when upstream and fork have diverged
-          # conflicts, and 422 when upstream includes workflow file changes
-          # and the token lacks workflow scope (GITHUB_TOKEN cannot grant it).
-          # Optional secret FORK_SYNC_TOKEN with workflow scope auto-syncs 422.
-          # Remaining 409/422 cases still open a conflict review PR.
-          if grep -qE 'HTTP (409|422)' "${sync_error_file}"; then
-            echo "sync_outcome=conflict" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          cat "${sync_error_file}" >&2
-          exit "${sync_status}"
-
-      - name: Trigger release draft workflow
-        if: steps.sync_upstream.outputs.sync_outcome == 'synced'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh workflow run release-pr.yml \
-            --repo "${GITHUB_REPOSITORY}" \
-            --ref "${BASE_BRANCH}"
 
       - name: Close obsolete conflict review PR
-        if: env.DRY_RUN != 'true' && (steps.compare.outputs.has_changes == 'false' || steps.sync_upstream.outputs.sync_outcome == 'synced')
+        if: env.DRY_RUN != 'true' && steps.compare.outputs.ahead_count == '0'
         env:
           GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
         run: |
-          set -euo pipefail
-
-          retry_gh() {
-            local attempt=1
-            local max_attempts=5
-
-            while true; do
-              if "$@"; then
-                return 0
-              fi
-
-              if [ "${attempt}" -ge "${max_attempts}" ]; then
-                return 1
-              fi
-
-              sleep $((attempt * 3))
-              attempt=$((attempt + 1))
-            done
-          }
-
-          head_ref="${UPSTREAM_REPO_OWNER}:${UPSTREAM_BRANCH}"
-          pr_number="$({
-            retry_gh gh api \
-              --method GET \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${BASE_BRANCH}&head=${head_ref}" \
-              --jq '.[0].number // empty'
-          })"
-
-          if [ -n "${pr_number}" ]; then
-            retry_gh gh pr close "${pr_number}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --comment "Closing upstream sync review PR because manual conflict resolution is no longer needed."
+          pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base "$BASE_BRANCH" --head "${UPSTREAM_REPO_OWNER}:${UPSTREAM_BRANCH}" --json number --jq '.[0].number // ""')"
+          if [ -n "$pr" ]; then
+            gh pr close "$pr" --repo "$GITHUB_REPOSITORY" --comment "Closing obsolete upstream conflict review."
           fi
-
-      - name: Summarize automatic sync
-        if: steps.sync_upstream.outputs.sync_outcome == 'synced'
-        run: |
-          {
-            echo "Upstream sync completed automatically."
-            echo
-            echo "- Base branch updated: ${BASE_BRANCH}"
-            echo "- Upstream branch: upstream/${UPSTREAM_BRANCH}"
-            echo "- Upstream commits synced: ${{ steps.compare.outputs.ahead_count }}"
-            echo "- Latest upstream tag: ${{ steps.compare.outputs.latest_upstream_tag || 'none' }}"
-          } >> "${GITHUB_STEP_SUMMARY}"
 
       - id: review_pr
-        name: Create or update conflict review PR
-        if: env.DRY_RUN != 'true' && steps.sync_upstream.outputs.sync_outcome == 'conflict'
+        name: Create or update reviewed same-fork sync PR
+        if: steps.sync_upstream.outputs.sync_outcome == 'clean' || steps.sync_upstream.outputs.sync_outcome == 'conflict'
         env:
           GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
         run: |
           set -euo pipefail
-
-          retry_gh() {
-            local attempt=1
-            local max_attempts=5
-
-            while true; do
-              if "$@"; then
-                return 0
-              fi
-
-              if [ "${attempt}" -ge "${max_attempts}" ]; then
-                return 1
-              fi
-
-              sleep $((attempt * 3))
-              attempt=$((attempt + 1))
-            done
-          }
-
-          pr_title="chore: sync upstream ${UPSTREAM_BRANCH}"
-          if [ -n "${{ steps.compare.outputs.latest_upstream_tag }}" ]; then
-            pr_title="${pr_title} (${{ steps.compare.outputs.latest_upstream_tag }})"
-          fi
-
-          cat <<'EOF' > pr-body.md
-          ## Summary
-
-          Automatic fork sync from `router-for-me/CLIProxyAPI@main` into this fork's `main` branch reported merge conflicts.
-
-          - Latest upstream tag in merged history: `${{ steps.compare.outputs.latest_upstream_tag || 'none' }}`
-          - Upstream commits not yet in `main` when generated: `${{ steps.compare.outputs.ahead_count }}`
-          - Fork-only commits currently on `main`: `${{ steps.compare.outputs.behind_count }}`
-
-          ## Review Notes
-
-          - Review and resolve conflicts before merging.
-          - Merge using **Create a merge commit**.
-          - Do **not** squash or rebase this PR, or upstream tag ancestry used by fork releases will be lost.
-
-          ## Upstream Commits Pending In Base
-
-          ```text
-          EOF
-
-          git log --oneline --no-decorate --max-count=60 "origin/${BASE_BRANCH}..upstream/${UPSTREAM_BRANCH}" >> pr-body.md
-
-          cat <<'EOF' >> pr-body.md
-          ```
-
-          _Automatically generated by `upstream-sync-pr.yml`._
-          EOF
-
-          head_ref="${UPSTREAM_REPO_OWNER}:${UPSTREAM_BRANCH}"
-          existing_pr_json="$({
-            retry_gh gh api \
-              --method GET \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${BASE_BRANCH}&head=${head_ref}"
-          })"
-
-          existing_pr="$(printf '%s' "${existing_pr_json}" | jq -r '.[0].number // empty')"
-
-          if [ -n "${existing_pr}" ]; then
-            pr_response="$({
-              retry_gh gh api \
-                --method PATCH \
-                -H "Accept: application/vnd.github+json" \
-                "/repos/${GITHUB_REPOSITORY}/pulls/${existing_pr}" \
-                -f title="${pr_title}" \
-                -f body="$(cat pr-body.md)"
-            })"
-
-            {
-              echo "pr_number=${existing_pr}"
-              echo "pr_url=$(printf '%s' "${pr_response}" | jq -r '.html_url')"
-              echo "pr_action=updated"
-            } >> "${GITHUB_OUTPUT}"
+          base_sha="${{ steps.compare.outputs.base_sha }}"
+          upstream_sha="${{ steps.compare.outputs.upstream_sha }}"
+          owner="${GITHUB_REPOSITORY%%/*}"
+          if [ "${{ steps.sync_upstream.outputs.sync_outcome }}" = clean ]; then
+            head="${SYNC_BRANCH}"
+            title="chore: merge upstream ${UPSTREAM_BRANCH}"
           else
-            pr_response="$({
-              retry_gh gh api \
-                --method POST \
-                -H "Accept: application/vnd.github+json" \
-                "/repos/${GITHUB_REPOSITORY}/pulls" \
-                -f title="${pr_title}" \
-                -f head="${head_ref}" \
-                -f base="${BASE_BRANCH}" \
-                -f body="$(cat pr-body.md)" \
-                -F maintainer_can_modify=false
-            })"
-
-            {
-              echo "pr_number=$(printf '%s' "${pr_response}" | jq -r '.number')"
-              echo "pr_url=$(printf '%s' "${pr_response}" | jq -r '.html_url')"
-              echo "pr_action=created"
-            } >> "${GITHUB_OUTPUT}"
+            head="${UPSTREAM_REPO_OWNER}:${UPSTREAM_BRANCH}"
+            title="chore: resolve upstream ${UPSTREAM_BRANCH} conflicts"
           fi
-
-      - name: Summarize conflict PR
-        if: steps.review_pr.outputs.pr_url != ''
-        run: |
-          {
-            echo "Automatic upstream sync hit conflicts, so a review PR was ${{
-              steps.review_pr.outputs.pr_action
-            }}."
-            echo
-            echo "- PR: ${{ steps.review_pr.outputs.pr_url }}"
-            echo "- Base branch: ${BASE_BRANCH}"
-            echo "- Upstream branch: ${UPSTREAM_REPO_OWNER}:${UPSTREAM_BRANCH}"
-            echo "- Latest upstream tag: ${{ steps.compare.outputs.latest_upstream_tag || 'none' }}"
-          } >> "${GITHUB_STEP_SUMMARY}"
+          cat > pr-body.md <<EOF
+          ## Summary
+          Same-fork reviewed upstream synchronization; base ${base_sha}; upstream ${upstream_sha}.
+          Sync outcome: ${{ steps.sync_upstream.outputs.sync_outcome }}.
+          ## Review Notes
+          Preserve fork overlays and merge with a merge commit so upstream ancestry remains intact.
+          Upstream commits pending: ${{ steps.compare.outputs.ahead_count }}.
+          EOF
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${BASE_BRANCH}&head=${owner}:${SYNC_BRANCH}" --jq '.[0] // {}')"
+          pr="$(printf '%s' "$existing" | jq -r '.number // empty')"
+          if [ -n "$pr" ]; then
+            test "$(printf '%s' "$existing" | jq -r '.head.ref')" = "$SYNC_BRANCH"
+            test "$(printf '%s' "$existing" | jq -r '.head.repo.full_name')" = "$GITHUB_REPOSITORY"
+            gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file pr-body.md
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$head" --title "$title" --body-file pr-body.md
+          fi

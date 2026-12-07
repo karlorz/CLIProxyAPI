@@ -4,14 +4,8 @@ on:
   schedule:
     - cron: '43 2 * * *'
   workflow_dispatch:
-  pull_request_target:
-    types:
-      - closed
-    branches:
-      - main
 
 permissions:
-  actions: write
   contents: write
   pull-requests: write
 
@@ -26,18 +20,7 @@ env:
 
 jobs:
   draft-release-pr:
-    if: >-
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch' ||
-      (
-        github.event_name == 'pull_request_target' &&
-        github.event.action == 'closed' &&
-        github.event.pull_request.merged == true &&
-        github.event.pull_request.base.ref == 'main' &&
-        github.event.pull_request.base.repo.full_name == github.repository &&
-        github.event.pull_request.head.repo.full_name == 'router-for-me/CLIProxyAPI' &&
-        github.event.pull_request.head.ref == 'main'
-      )
+    if: github.repository == 'karlorz/CLIProxyAPI' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,361 +28,90 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
           token: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
-
       - name: Configure Git identity
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Configure upstream remote
+      - name: Fetch current main and upstream tags
         run: |
-          if git remote get-url upstream >/dev/null 2>&1; then
-            git remote set-url upstream "${UPSTREAM_REMOTE_URL}"
-          else
-            git remote add upstream "${UPSTREAM_REMOTE_URL}"
-          fi
-
-      - name: Fetch origin and upstream tags
-        run: |
-          git fetch --force origin "${BASE_BRANCH}"
+          git remote set-url upstream "${UPSTREAM_REMOTE_URL}" 2>/dev/null || git remote add upstream "${UPSTREAM_REMOTE_URL}"
+          git fetch --force origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
           git fetch --force --tags origin
           git fetch --force --tags upstream main
-
       - id: plan_release
         name: Determine release draft state
         run: |
           set -euo pipefail
-
           base_ref="origin/${BASE_BRANCH}"
-          last_release_tag="$(
-            git tag --merged "${base_ref}" --list 'v*.*.*-*' \
-              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$' \
-              | sort -V \
-              | tail -n 1 || true
-          )"
-          latest_upstream_tag="$(
-            git tag --merged "${base_ref}" --list 'v*' \
-              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-              | sort -V \
-              | tail -n 1 || true
-          )"
-
-          if [ -n "${last_release_tag}" ]; then
+          last_release_tag="$(git tag --merged "${base_ref}" --list 'v*.*.*-*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$' | sort -V | tail -n 1 || true)"
+          latest_upstream_tag="$(git tag --merged "${base_ref}" --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          if [ -n "$last_release_tag" ]; then
             unreleased_count="$(git rev-list --count "${last_release_tag}..${base_ref}")"
           else
             unreleased_count="$(git rev-list --count "${base_ref}")"
           fi
-
-          if [ "${unreleased_count}" -eq 0 ]; then
-            {
-              echo "has_changes=false"
-              echo "last_release_tag=${last_release_tag}"
-              echo "latest_upstream_tag=${latest_upstream_tag}"
-            } >> "${GITHUB_OUTPUT}"
+          if [ "$unreleased_count" -eq 0 ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          if [ -z "${latest_upstream_tag}" ]; then
-            echo "No reachable upstream semantic version tag was found for ${base_ref}." >&2
-            exit 1
-          fi
-
-          escaped_upstream_tag="${latest_upstream_tag//./\\.}"
-          highest_suffix="$(
-            git tag --list "${latest_upstream_tag}-*" \
-              | grep -E "^${escaped_upstream_tag}-[0-9]+$" \
-              | sed "s/^${latest_upstream_tag}-//" \
-              | sort -n \
-              | tail -n 1 || true
-          )"
-
-          if [ -n "${highest_suffix}" ]; then
-            next_suffix=$((highest_suffix + 1))
-          else
-            next_suffix=0
-          fi
-
-          release_tag="${latest_upstream_tag}-${next_suffix}"
-
+          test -n "$latest_upstream_tag"
+          escaped="${latest_upstream_tag//./\\.}"
+          highest="$(git tag --list "${latest_upstream_tag}-*" | grep -E "^${escaped}-[0-9]+$" | sed "s/^${latest_upstream_tag}-//" | sort -n | tail -n 1 || true)"
+          next=0
+          if [ -n "$highest" ]; then next=$((highest + 1)); fi
           {
             echo "has_changes=true"
-            echo "release_tag=${release_tag}"
+            echo "release_tag=${latest_upstream_tag}-${next}"
             echo "last_release_tag=${last_release_tag}"
             echo "latest_upstream_tag=${latest_upstream_tag}"
             echo "unreleased_count=${unreleased_count}"
-          } >> "${GITHUB_OUTPUT}"
-
+            echo "base_sha=$(git rev-parse "${base_ref}")"
+          } >> "$GITHUB_OUTPUT"
       - name: Close stale release PR when nothing changed
         if: steps.plan_release.outputs.has_changes == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-
-          existing_pr="$(
-            gh pr list \
-              --repo "${GITHUB_REPOSITORY}" \
-              --state open \
-              --base "${BASE_BRANCH}" \
-              --head "${RELEASE_BRANCH}" \
-              --json number \
-              --jq '.[0].number // ""'
-          )"
-
-          if [ -n "${existing_pr}" ]; then
-            gh pr close "${existing_pr}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --comment "Closing stale release draft because there are no unreleased changes."
-          fi
-
-          {
-            echo "No unreleased changes found for a release draft."
-            echo
-            echo "- Base branch: ${BASE_BRANCH}"
-            echo "- Last release tag: ${{ steps.plan_release.outputs.last_release_tag || 'none' }}"
-            echo "- Latest reachable upstream tag: ${{ steps.plan_release.outputs.latest_upstream_tag || 'none' }}"
-          } >> "${GITHUB_STEP_SUMMARY}"
-
+          pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base "$BASE_BRANCH" --head "$RELEASE_BRANCH" --json number --jq '.[0].number // ""')"
+          if [ -n "$pr" ]; then gh pr close "$pr" --repo "$GITHUB_REPOSITORY" --comment "No unreleased changes remain."; fi
       - id: build_branch
         name: Build release draft branch
         if: steps.plan_release.outputs.has_changes == 'true'
         run: |
           set -euo pipefail
-
-          git checkout -B "${RELEASE_BRANCH}" "origin/${BASE_BRANCH}"
+          git checkout -B "$RELEASE_BRANCH" "origin/${BASE_BRANCH}"
+          test "$(git rev-parse HEAD)" = "${{ steps.plan_release.outputs.base_sha }}"
           git commit --allow-empty -m "release: ${{ steps.plan_release.outputs.release_tag }}"
           git push --force-with-lease origin "HEAD:refs/heads/${RELEASE_BRANCH}"
-          echo "head_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
-
-      - name: Prepare release PR body
-        if: steps.plan_release.outputs.has_changes == 'true'
-        run: |
-          set -euo pipefail
-
-          if [ -n "${{ steps.plan_release.outputs.last_release_tag }}" ]; then
-            commit_range="${{ steps.plan_release.outputs.last_release_tag }}..origin/${BASE_BRANCH}"
-          else
-            commit_range="origin/${BASE_BRANCH}"
-          fi
-
-          {
-            echo "PR_TITLE=release: ${{ steps.plan_release.outputs.release_tag }}"
-            echo "RELEASE_TAG=${{ steps.plan_release.outputs.release_tag }}"
-          } >> "${GITHUB_ENV}"
-
-          cat <<'EOF' > pr-body.md
-          ## Summary
-
-          Automatic fork release PR. It is marked ready and merged with a merge commit; no draft wait.
-
-          Release Tag: ${{ steps.plan_release.outputs.release_tag }}
-          Base Upstream Tag: ${{ steps.plan_release.outputs.latest_upstream_tag }}
-          Previous Fork Release: ${{ steps.plan_release.outputs.last_release_tag || 'none' }}
-          Unreleased Commit Count: ${{ steps.plan_release.outputs.unreleased_count }}
-
-          ## Review Notes
-
-          - Do not squash or rebase; merge commit only so upstream tag ancestry stays intact.
-          - Conflict-review PRs from `router-for-me:main` are not auto-merged.
-
-          ## Unreleased Commits On Main
-
-          ```text
-          EOF
-
-          git log --oneline --no-decorate --max-count=80 "${commit_range}" >> pr-body.md
-
-          cat <<'EOF' >> pr-body.md
-          ```
-
-          _Automatically generated by `release-pr.yml`._
-          EOF
-
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - id: upsert_pr
-        name: Create or update release PR
+        name: Create or update release PR for owner-attended merge
         if: steps.plan_release.outputs.has_changes == 'true'
         env:
           GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-
-          retry_gh() {
-            local attempt=1
-            local max_attempts=5
-
-            while true; do
-              if "$@"; then
-                return 0
-              fi
-
-              if [ "${attempt}" -ge "${max_attempts}" ]; then
-                return 1
-              fi
-
-              sleep $((attempt * 3))
-              attempt=$((attempt + 1))
-            done
-          }
-
-          existing_pr_json="$(
-            retry_gh gh api \
-              --method GET \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/pulls" \
-              -f state=open \
-              -f base="${BASE_BRANCH}" \
-              -f head="${REPO_OWNER}:${RELEASE_BRANCH}" \
-              --jq '.[0] // {}'
-          )"
-
-          existing_pr="$(printf '%s' "${existing_pr_json}" | jq -r '.number // empty')"
-          existing_url="$(printf '%s' "${existing_pr_json}" | jq -r '.html_url // empty')"
-
-          if [ -n "${existing_pr}" ]; then
-            retry_gh gh pr edit "${existing_pr}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "${PR_TITLE}" \
-              --body-file pr-body.md
-
-            retry_gh gh pr ready "${existing_pr}" \
-                --repo "${GITHUB_REPOSITORY}" || true
-
-            {
-              echo "pr_number=${existing_pr}"
-              echo "pr_url=${existing_url}"
-              echo "pr_action=updated"
-            } >> "${GITHUB_OUTPUT}"
+          cat > pr-body.md <<EOF
+          ## Summary
+          Automatic fork release PR; all four real required checks must pass before the owner-attended merge.
+          Release Tag: ${{ steps.plan_release.outputs.release_tag }}
+          Base Upstream Tag: ${{ steps.plan_release.outputs.latest_upstream_tag }}
+          Previous Fork Release: ${{ steps.plan_release.outputs.last_release_tag }}
+          Unreleased Commit Count: ${{ steps.plan_release.outputs.unreleased_count }}
+          Expected base: ${{ steps.plan_release.outputs.base_sha }}.
+          ## Review Notes
+          Merge with a merge commit, preserving ancestry. No checks are skipped by this PR.
+          EOF
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${BASE_BRANCH}&head=${REPO_OWNER}:${RELEASE_BRANCH}" --jq '.[0] // {}')"
+          pr="$(printf '%s' "$existing" | jq -r '.number // empty')"
+          if [ -n "$pr" ]; then
+            test "$(printf '%s' "$existing" | jq -r '.head.sha')" = "${{ steps.build_branch.outputs.head_sha }}"
+            test "$(printf '%s' "$existing" | jq -r '.head.repo.full_name')" = "$GITHUB_REPOSITORY"
+            gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "release: ${{ steps.plan_release.outputs.release_tag }}" --body-file pr-body.md
           else
-            pr_url="$(
-              retry_gh gh pr create \
-                --repo "${GITHUB_REPOSITORY}" \
-                --base "${BASE_BRANCH}" \
-                --head "${REPO_OWNER}:${RELEASE_BRANCH}" \
-                --title "${PR_TITLE}" \
-                --body-file pr-body.md
-            )"
-
-            {
-              echo "pr_number=$(basename "${pr_url}")"
-              echo "pr_url=${pr_url}"
-              echo "pr_action=created"
-            } >> "${GITHUB_OUTPUT}"
+            gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "${REPO_OWNER}:${RELEASE_BRANCH}" --title "release: ${{ steps.plan_release.outputs.release_tag }}" --body-file pr-body.md
           fi
-
-      - id: wait_pr_ci
-        name: Wait for bot/release-pr skip jobs
-        if: steps.upsert_pr.outputs.pr_number != ''
-        env:
-          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
-          FORK_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
-          EXPECTED_HEAD_SHA: ${{ steps.build_branch.outputs.head_sha }}
-          PR_NUMBER: ${{ steps.upsert_pr.outputs.pr_number }}
-        run: python3 .github/scripts/wait-release-pr-ci.py
-
-      - id: merge_release_pr
-        name: Merge release PR
-        if: steps.upsert_pr.outputs.pr_number != ''
-        env:
-          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
-          GITHUB_DISPATCH_TOKEN: ${{ github.token }}
-          FORK_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
-          RELEASE_TAG: ${{ steps.plan_release.outputs.release_tag }}
-          EXPECTED_HEAD_SHA: ${{ steps.build_branch.outputs.head_sha }}
-        run: |
-          set -euo pipefail
-
-          retry_gh() {
-            local attempt=1
-            local max_attempts=5
-
-            while true; do
-              if "$@"; then
-                return 0
-              fi
-
-              if [ "${attempt}" -ge "${max_attempts}" ]; then
-                return 1
-              fi
-
-              sleep $((attempt * 3))
-              attempt=$((attempt + 1))
-            done
-          }
-
-          pr_number="${{ steps.upsert_pr.outputs.pr_number }}"
-          expected_sha="${EXPECTED_HEAD_SHA}"
-          pr_json="$(
-            gh pr view "${pr_number}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --json headRefOid,headRefName,headRepository,baseRefName,state,isDraft
-          )"
-          head_sha="$(printf '%s' "${pr_json}" | jq -r '.headRefOid // empty')"
-          head_ref="$(printf '%s' "${pr_json}" | jq -r '.headRefName // empty')"
-          head_repo="$(printf '%s' "${pr_json}" | jq -r '.headRepository.nameWithOwner // empty')"
-          base_ref="$(printf '%s' "${pr_json}" | jq -r '.baseRefName // empty')"
-          pr_state="$(printf '%s' "${pr_json}" | jq -r '.state // empty')"
-          pr_draft="$(printf '%s' "${pr_json}" | jq -r '.isDraft')"
-          if [ "${pr_state}" != "OPEN" ]; then
-            echo "Release PR state ${pr_state} != OPEN" >&2
-            exit 1
-          fi
-          if [ "${pr_draft}" != "false" ]; then
-            echo "Release PR is still a draft" >&2
-            exit 1
-          fi
-          if [ "${head_sha}" != "${expected_sha}" ]; then
-            echo "Release PR head ${head_sha} != expected ${expected_sha}" >&2
-            exit 1
-          fi
-          if [ "${head_ref}" != "${RELEASE_BRANCH}" ]; then
-            echo "Release PR head ref ${head_ref} != ${RELEASE_BRANCH}" >&2
-            exit 1
-          fi
-          if [ "${head_repo}" != "${GITHUB_REPOSITORY}" ]; then
-            echo "Release PR head repo ${head_repo} != ${GITHUB_REPOSITORY}" >&2
-            exit 1
-          fi
-          if [ "${base_ref}" != "${BASE_BRANCH}" ]; then
-            echo "Release PR base ref ${base_ref} != ${BASE_BRANCH}" >&2
-            exit 1
-          fi
-          gh pr ready "${pr_number}" --repo "${GITHUB_REPOSITORY}" || true
-          retry_gh gh pr merge "${pr_number}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --merge \
-            --match-head-commit "${expected_sha}" \
-            --subject "release: ${RELEASE_TAG}"
-          merge_sha="$(
-            gh pr view "${pr_number}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --json mergeCommit \
-              --jq '.mergeCommit.oid // empty'
-          )"
-          if [ -z "${merge_sha}" ]; then
-            echo "Release PR merged but merge commit SHA is missing." >&2
-            exit 1
-          fi
-          echo "merge_sha=${merge_sha}" >> "${GITHUB_OUTPUT}"
-
-          if [ -z "${FORK_SYNC_TOKEN}" ]; then
-            GH_TOKEN="${GITHUB_DISPATCH_TOKEN}" gh workflow run fork-tag.yml \
-              --repo "${GITHUB_REPOSITORY}" \
-              -f "release_tag=${RELEASE_TAG}" \
-              -f "target_sha=${merge_sha}"
-          fi
-
-      - name: Summarize release PR
-        if: steps.upsert_pr.outputs.pr_url != ''
-        run: |
-          {
-            echo "Release PR ${{
-              steps.upsert_pr.outputs.pr_action
-            }} and merge attempted."
-            echo
-            echo "- PR: ${{ steps.upsert_pr.outputs.pr_url }}"
-            echo "- Release tag: ${{ steps.plan_release.outputs.release_tag }}"
-            echo "- Previous fork release: ${{ steps.plan_release.outputs.last_release_tag || 'none' }}"
-            echo "- Base upstream tag: ${{ steps.plan_release.outputs.latest_upstream_tag }}"
-            echo "- Merge SHA: ${{ steps.merge_release_pr.outputs.merge_sha || 'none' }}"
-          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Summarize owner-attended release review
+        if: steps.plan_release.outputs.has_changes == 'true'
+        run: echo "Release PR prepared. Wait for all four real checks and owner-attended merge; this workflow never merges or tags."

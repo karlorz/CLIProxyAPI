@@ -8,15 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  skip-bot-release-pr:
-    if: github.head_ref == 'bot/release-pr'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Skip required PR CI for bot/release-pr
-        run: echo 'bot/release-pr is covered by release-pr.yml; skipping pr-test-build'
-
   build:
-    if: github.head_ref != 'bot/release-pr'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -27,7 +19,11 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Check Go formatting
-        run: test -z "$(gofmt -l test/workflows/fork_maintenance_pipeline_test.go test/workflows/agents_md_guard_test.go)"
+        run: test -z "$(gofmt -l test/workflows/*.go)"
+      - name: Check workflow structure
+        run: |
+          python3 -m pip install --quiet PyYAML
+          python3 test/workflows/validate_workflow_yaml.py agents-md-guard.yml fork-tag.yml pr-path-guard.yml pr-test-build.yml release-pr-merge.yml release-pr.yml upstream-sync-pr.yml release.yaml
       - name: Test exact source
         run: go test ./...
       - name: Build
@@ -44,7 +40,6 @@ jobs:
           rm -f test-output-solaris
 
   ops-kr01-fork-release:
-    if: github.head_ref != 'bot/release-pr'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

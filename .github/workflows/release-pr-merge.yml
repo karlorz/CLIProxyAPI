@@ -1,0 +1,31 @@
+name: merge-release-after-ci
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  merge-reviewed-release-pr:
+    # Never execute workflow logic introduced by a bot-authored push before review.
+    if: github.repository == 'karlorz/CLIProxyAPI' && github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require real exact-head CI before owner-attended merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_MERGE_SHA: ${{ github.sha }}
+        run: python3 .github/scripts/wait-release-pr-ci.py
