@@ -22,7 +22,6 @@ def load(name, filename):
 
 pipeline = load("pipeline", "pipeline.py")
 live = load("single_live", "single-live.py")
-gate = load("environment_gate", "environment-gate.py")
 
 
 class EvidenceTests(unittest.TestCase):
@@ -135,15 +134,19 @@ class EvidenceTests(unittest.TestCase):
                 pipeline.deploy("42")
             transport.assert_not_called()
 
-    def test_environment_fail_closed(self):
-        with self.assertRaises(RuntimeError):
-            gate.validate({})
-        good = dict(protection_rules=[dict(type="required_reviewers", reviewers=[{"id": 1}], prevent_self_review=True)],
-                    can_admins_bypass=False, deployment_branch_policy=dict(custom_branch_policies=True))
-        gate.validate(good)
-        good["can_admins_bypass"] = True
-        with self.assertRaises(RuntimeError):
-            gate.validate(good)
+    def test_mac_private_pin_required(self):
+        with patch.dict(os.environ, {"CPA_KR01_AUTO_DEPLOY": "true", "CPA_KR01_PIN_MACHINE_ID": ""}):
+            with self.assertRaisesRegex(RuntimeError, "private"):
+                pipeline.deploy("42")
+
+    def test_empty_pr_list_still_evaluates_release(self):
+        with patch.object(pipeline, "gh", side_effect=[dict(tag_name="v8.1.99-0", immutable=True), []]), \
+                patch.object(pipeline.subprocess, "check_output", return_value="8.1.15-0\ndefault\n123\n"), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            pipeline.precheck()
+            status = json.loads(output.getvalue())
+            self.assertTrue(status["release_differs"])
+            self.assertEqual(status["maintenance_prs"], [])
 
 
 class TransactionTests(unittest.TestCase):
@@ -243,14 +246,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("needs.prepare-release.outputs.source_sha", text)
 
     def test_trusted_deployment_boundary(self):
-        text = (ROOT.parents[1] / ".github/workflows/kr01-deploy.yml").read_text()
-        self.assertIn("workflow_run:", text)
-        self.assertIn("ref: ${{ github.sha }}", text)
-        self.assertNotIn("download-artifact", text)
-        self.assertNotIn("pull_request", text)
-        self.assertIn("vars.CPA_KR01_AUTO_DEPLOY == 'true'", text)
-        self.assertIn("cancel-in-progress: false", text)
-        self.assertIn("environment: kr01-production", text)
+        text = (ROOT / "pipeline.py").read_text()
+        self.assertIn('StrictHostKeyChecking=yes', text)
+        self.assertIn('UpdateHostKeys=no', text)
+        self.assertIn('deployment code must be reviewed current main', text)
+        self.assertIn('deployment tooling must be clean', text)
+        self.assertNotIn('KR01_SSH_KEY', text)
+        self.assertFalse((ROOT.parents[1] / '.github/workflows/kr01-deploy.yml').exists())
 
 
 if __name__ == "__main__":

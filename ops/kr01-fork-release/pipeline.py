@@ -51,7 +51,7 @@ def tag_sha(tag):
 
 
 def verify(run_id, out):
-    require(os.environ.get("GITHUB_REPOSITORY") == REPO, "repository mismatch")
+    require(os.environ.get("GITHUB_REPOSITORY", REPO) == REPO, "repository mismatch")
     require(str(run_id).isdigit(), "invalid run ID")
     run = gh(f"repos/{REPO}/actions/runs/{run_id}")
     workflow = gh(f"repos/{REPO}/actions/workflows/release.yaml")
@@ -112,6 +112,37 @@ def verify(run_id, out):
     return manifest
 
 
+def latest_run():
+    release = gh(f"repos/{REPO}/releases/latest")
+    require(release.get("immutable") is True and not release["draft"] and not release["prerelease"],
+            "latest stable release must be immutable")
+    assets = [a for a in release["assets"] if a["name"] == "kr01-manifest.json"]
+    require(len(assets) == 1, "complete release manifest missing")
+    manifest = json.loads(download(assets[0]))
+    require(isinstance(manifest.get("run_id"), int), "invalid manifest run ID")
+    return str(manifest["run_id"])
+
+
+def precheck():
+    # One bounded snapshot. PR maintenance and release deployment are separate eligibility decisions.
+    release = gh(f"repos/{REPO}/releases/latest")
+    pulls = gh(f"repos/{REPO}/pulls?state=open&base=main&per_page=100")
+    candidates = [dict(number=p["number"], head=p["head"]["sha"], branch=p["head"]["ref"])
+                  for p in pulls if p["head"]["repo"]["full_name"] == REPO and
+                  p["head"]["ref"] in ("bot/upstream-sync", "bot/release-pr")]
+    require(TAG.fullmatch(release["tag_name"]), "latest release tag is unstable")
+    probe = "cat /root/cliproxyapi/version.txt; cat /root/cliproxyapi/asset-variant.txt; systemctl --user show cliproxyapi.service -p MainPID --value"
+    result = subprocess.check_output(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                                      "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=10", "kr01", probe],
+                                     timeout=20, text=True).splitlines()
+    require(len(result) == 3 and TAG.fullmatch("v" + result[0]) and result[1] == "default" and
+            result[2].isdigit() and int(result[2]) > 0, "live baseline unreadable")
+    print(json.dumps(dict(maintenance_prs=candidates, stable_tag=release["tag_name"],
+                          immutable=release.get("immutable", False), live_version=result[0],
+                          release_differs=release["tag_name"][1:] != result[0],
+                          note="empty maintenance_prs does not skip release eligibility"), sort_keys=True))
+
+
 def publish():
     tag = os.environ["RELEASE_TAG"]
     source = os.environ["SOURCE_SHA"]
@@ -136,20 +167,17 @@ def publish():
 def deploy(run_id):
     import tempfile
     require(os.environ.get("CPA_KR01_AUTO_DEPLOY") == "true", "deployment gate closed")
-    for key in ("KR01_SSH_TARGET", "KR01_SSH_KEY", "KR01_KNOWN_HOSTS", "KR01_MACHINE_ID"):
-        require(os.environ.get(key), f"missing {key}")
-    target = os.environ["KR01_SSH_TARGET"]
-    require(re.fullmatch(r"[a-zA-Z0-9_.@-]+", target) and not target.startswith("-"), "invalid SSH target")
+    require(os.environ.get("CPA_KR01_PIN_MACHINE_ID"), "missing private CPA_KR01_PIN_MACHINE_ID")
+    require(sys.platform == "darwin", "production transport is Mac-only")
+    root = Path(__file__).resolve().parents[2]
+    current = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    require(current == gh(f"repos/{REPO}/commits/main")["sha"], "deployment code must be reviewed current main")
+    require(not subprocess.check_output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all", "--", "ops/kr01-fork-release"], text=True),
+            "deployment tooling must be clean")
     with tempfile.TemporaryDirectory(prefix="kr01-deploy-") as tmp:
         out = Path(tmp)
         manifest = verify(run_id, out)
-        (out / "identity").write_text(os.environ["KR01_MACHINE_ID"])
-        key = out / "key"
-        key.write_text(os.environ["KR01_SSH_KEY"])
-        key.chmod(0o600)
-        known = out / "known_hosts"
-        known.write_text(os.environ["KR01_KNOWN_HOSTS"])
-        known.chmod(0o600)
+        (out / "identity").write_text(os.environ["CPA_KR01_PIN_MACHINE_ID"])
         payload = io.BytesIO()
         with tarfile.open(fileobj=payload, mode="w") as tf:
             for name in ("candidate", "manifest.json", "identity"):
@@ -169,10 +197,9 @@ def deploy(run_id):
         )
         # Recheck currentness immediately before opening production transport.
         require(gh(f"repos/{REPO}/commits/main")["sha"] == manifest["source_sha"], "source superseded")
-        command = ["ssh", "-T", "-i", str(key), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-                   "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}",
-                   "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
-                   target, "python3 -c " + shlex.quote(receiver)]
+        command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                   "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
+                   "-o", "ServerAliveCountMax=3", "kr01", "python3 -c " + shlex.quote(receiver)]
         result = subprocess.run(command, input=payload.getvalue(), timeout=900)
         require(result.returncode == 0, "deployment failed or outcome unknown; inspect host receipt before retry")
 
@@ -183,8 +210,10 @@ if __name__ == "__main__":
             publish()
         elif sys.argv[1] == "verify":
             verify(sys.argv[2], Path(sys.argv[3]))
+        elif sys.argv[1] == "precheck":
+            precheck()
         elif sys.argv[1] == "deploy":
-            deploy(sys.argv[2])
+            deploy(latest_run() if sys.argv[2] == "latest" else sys.argv[2])
         else:
             raise RuntimeError("unknown command")
     except Exception as error:
