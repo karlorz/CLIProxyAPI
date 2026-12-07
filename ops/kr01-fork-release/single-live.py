@@ -105,13 +105,13 @@ class Transaction:
                        env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root"})
 
     def single(self):
+        self.legacy('cpa_kr01_refuse_active_system_unit; cpa_kr01_port_free 127.0.0.1 8318; '
+                    'cpa_kr01_wait_ready 127.0.0.1 8317 cliproxyapi.service /root/cliproxyapi/cli-proxy-api')
         pid = int(command(["systemctl", "--user", "show", UNIT, "-p", "MainPID", "--value"]))
         need(processes() == [(pid, str(self.binary))], "single exact live process required")
         with open(f"/proc/{pid}/exe", "rb") as loaded:
             need(hashlib.file_digest(loaded, "sha256").hexdigest() == sha(self.binary),
                  "loaded executable differs from disk")
-        self.legacy('cpa_kr01_refuse_active_system_unit; cpa_kr01_port_free 127.0.0.1 8318; '
-                    'cpa_kr01_wait_ready 127.0.0.1 8317 cliproxyapi.service /root/cliproxyapi/cli-proxy-api')
 
     def stopped(self):
         self.legacy('cpa_kr01_stop_live_verified')
