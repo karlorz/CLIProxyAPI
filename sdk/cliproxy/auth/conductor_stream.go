@@ -206,11 +206,6 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 	}
 }
 
-// shouldRecordCanceledUpstreamError reports whether an upstream error should
-// still be recorded when the request context was canceled while the executor
-// was returning: errors carrying RetryAfter, terminal TOS_VIOLATION responses,
-// and terminal revoked/invalid OAuth grant errors. Plain client cancellations
-// without these markers return false.
 func isCanceledTerminalGrantError(err error) bool {
 	if err == nil || codex.IsRefreshPreSendError(err) {
 		return false
@@ -259,11 +254,16 @@ func isConfirmedCanceledTerminalCredentialError(provider string, err error) bool
 		isCanceledTerminalGrantError(err)
 }
 
+// shouldRecordCanceledUpstreamError preserves classified upstream failures during cancellation.
 func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if retryAfterFromError(err) != nil {
+		return true
+	}
+	// Preserve an explicitly classified upstream failure after downstream cancellation.
+	if statusCodeFromError(err) == http.StatusBadGateway && strings.EqualFold(errorCodeFromError(err), ErrorCodeTransientTransport) {
 		return true
 	}
 	if statusCodeFromError(err) == http.StatusTooManyRequests && isCredentialScopedError(err) {
@@ -272,12 +272,7 @@ func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 	return isConfirmedCanceledTerminalCredentialError(provider, err)
 }
 
-// recordCanceledUpstreamCooldown keeps an upstream-confirmed cooldown or
-// terminal credential error (RetryAfter, 403 TOS_VIOLATION, or 401/400
-// invalid_grant) when the request context was canceled while the executor was
-// returning, for example because the downstream connection was closed in
-// response to the same upstream error. Plain client cancellations are not
-// recorded.
+// recordCanceledUpstreamCooldown records eligible upstream failures independently of client cancellation.
 func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, ephemeral bool, executionSeq uint64) {
 	m.recordCanceledUpstreamCooldownWithStateOnly(ctx, auth, provider, resultModel, routeModel, opts, err, ephemeral, executionSeq, false)
 }

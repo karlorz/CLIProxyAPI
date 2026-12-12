@@ -77,7 +77,8 @@ func PublishTranslatedClaudeStreamFailure(ctx context.Context, retainedErr error
 
 // StopTranslatedClaudeStream publishes failure usage and propagates a terminal StreamChunk.Err
 // once after a translated Claude stream emitted an SSE error event.
-func StopTranslatedClaudeStream(ctx context.Context, retainedErr *error, reporter *UsageReporter, streamUsage *StreamUsageBuffer, out chan<- cliproxyexecutor.StreamChunk) bool {
+// The caller owns the buffered channel's only producer and closes it after return.
+func StopTranslatedClaudeStream(ctx context.Context, retainedErr *error, reporter *UsageReporter, streamUsage *StreamUsageBuffer, out chan cliproxyexecutor.StreamChunk) bool {
 	if retainedErr == nil || *retainedErr == nil {
 		return false
 	}
@@ -92,6 +93,21 @@ func StopTranslatedClaudeStream(ctx context.Context, retainedErr *error, reporte
 	select {
 	case out <- cliproxyexecutor.StreamChunk{Err: err}:
 	case <-ctx.Done():
+		// After cancellation, the sole producer replaces a queued payload with the terminal error.
+		if cap(out) > 0 {
+			select {
+			case stale := <-out:
+				if stale.Err != nil {
+					out <- stale
+					return true
+				}
+			default:
+			}
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: err}:
+			default:
+			}
+		}
 	}
 	return true
 }
