@@ -68,6 +68,18 @@ func dialServerTunnelWithType(t *testing.T, baseURL, apiKey string, role wstunne
 	t.Cleanup(func() {
 		_ = conn.Close()
 	})
+	if role == wstunnel.RoleServer {
+		// The protocol response proves server registration before dependent clients connect.
+		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"list_servers","request_id":"registration-barrier"}`)); errWrite != nil {
+			t.Fatalf("write server registration barrier: %v", errWrite)
+		}
+		barrier := readServerTunnelJSON(t, conn)
+		if barrier.Get("type").String() != wstunnel.ControlTypeError ||
+			barrier.Get("code").String() != wstunnel.ErrCodeUnsupportedRoleAction ||
+			barrier.Get("request_id").String() != "registration-barrier" {
+			t.Fatalf("unexpected server registration barrier: %s", barrier.Raw)
+		}
+	}
 	return conn
 }
 
