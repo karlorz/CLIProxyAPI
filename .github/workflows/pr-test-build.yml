@@ -3,6 +3,11 @@ name: pr-test-build
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      cancellation_evidence:
+        description: Run base-regression proof and repeated cancellation race tests
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -63,3 +68,28 @@ jobs:
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.11
           "$(go env GOPATH)/bin/actionlint" -shellcheck= -pyflakes=
+
+  cancellation-evidence:
+    if: github.event_name == 'workflow_dispatch' && inputs.cancellation_evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact repair
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify cancellation changes are formatted
+        run: |
+          test -z "$(gofmt -l sdk/cliproxy/auth/conductor_stream.go sdk/cliproxy/auth/conductor_stream_cancel_accounting_test.go internal/runtime/executor/helps/apply_patch.go internal/runtime/executor/helps/translated_stream_cancel_test.go)"
+      - name: Prove regressions reject original production code
+        run: python3 .github/scripts/cancellation-base-proof.py
+      - name: Repeat repaired cancellation tests with race detection
+        run: |
+          go test -race -count=20 -timeout=15m ./sdk/cliproxy/auth -run '^(TestShouldRecordCanceledUpstreamErrorTransientTransport502Eligibility|TestWrapStreamResult(Canceled|ErrorDeliveryThenCancel)|TestDrainCanceledStreamChunks)'
+          go test -race -count=20 -timeout=10m ./internal/runtime/executor/helps -run '^TestStopTranslatedClaudeStream'
+          go test -race -count=20 -timeout=15m ./internal/runtime/executor -run '^TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure$'
