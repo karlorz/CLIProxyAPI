@@ -59,6 +59,10 @@ func translateCodexRequestPairWithUpdateIntentContext(ctx context.Context, from,
 		translated := sdktranslator.TranslateRequestEnvelope(ctx, from, to, sdktranslator.RequestEnvelope{Format: from, Model: model, Stream: stream, Body: raw})
 		return translated.Body, translated.ConfigurationUpdatesChanged, translated.Err
 	}
+	if len(originalPayload) == 0 {
+		body, changed, err := translate(payload)
+		return nil, body, changed, err
+	}
 	if bytes.Equal(originalPayload, payload) {
 		body, changed, err := translate(payload)
 		return body, body, changed, err
@@ -116,15 +120,16 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 	if req == nil {
 		return nil
 	}
-	apiKey, _ := codexCredsForRequest(req.Context(), auth, req.Header)
-	if codexUseSIWCForRequest(req.Context(), auth, req.Header) && req.URL != nil && req.URL.Scheme == "https" &&
+	reqCtx := e.withCodexExtraUserAgents(req.Context())
+	apiKey, _ := codexCredsForRequest(reqCtx, auth, req.Header)
+	if codexUseSIWCForRequest(reqCtx, auth, req.Header) && req.URL != nil && req.URL.Scheme == "https" &&
 		req.URL.Host == "chatgpt.com" && req.URL.Path == "/backend-api/codex/alpha/search" {
 		// ChatGPT Alpha Search requires the original OAuth partition, not SIWC.
 		apiKey, _ = auth.Metadata["access_token"].(string)
 		if strings.TrimSpace(apiKey) == "" {
 			return statusErr{code: http.StatusUnauthorized, msg: "codex executor: original OAuth access_token is required for ChatGPT Alpha Search"}
 		}
-	} else if errSIWC := ensureCodexSIWCCredentialsForRequest(req.Context(), auth, apiKey, req.Header); errSIWC != nil {
+	} else if errSIWC := ensureCodexSIWCCredentialsForRequest(reqCtx, auth, apiKey, req.Header); errSIWC != nil {
 		return errSIWC
 	}
 	if strings.TrimSpace(apiKey) != "" {
@@ -149,6 +154,7 @@ func (e *CodexExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 	if ctx == nil {
 		ctx = req.Context()
 	}
+	ctx = e.withCodexExtraUserAgents(ctx)
 	httpReq := req.WithContext(ctx)
 	if err := e.PrepareRequest(httpReq, auth); err != nil {
 		return nil, err
@@ -180,7 +186,8 @@ func normalizeCodexHTTPOptionsDoc(doc *ojson.Doc, stream bool) {
 
 func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, doc *ojson.Doc, headers http.Header) (string, error) {
 	isChat := sourceFormatEqual(from, sdktranslator.FormatOpenAI)
-	if sourceFormatEqual(from, sdktranslator.FormatClaude) {
+	isClaude := sourceFormatEqual(from, sdktranslator.FormatClaude)
+	if isClaude {
 		modelName := ""
 		if doc != nil {
 			modelName = strings.TrimSpace(doc.Get("model").String())
@@ -195,9 +202,10 @@ func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req clip
 		if ok && cached.ID != "" {
 			return cached.ID, nil
 		}
-	} else if isChat || sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
+	}
+	if isChat || isClaude || sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
 		key := ojson.GetBytesNoCopy(req.Payload, "prompt_cache_key").String()
-		if isChat {
+		if isChat || isClaude {
 			key = strings.TrimSpace(key)
 		}
 		if key != "" {
@@ -206,6 +214,11 @@ func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req clip
 	}
 	if sessionID := helps.ProviderSessionUUID("codex", req.Metadata); sessionID != "" {
 		return sessionID, nil
+	}
+	if isChat || isClaude {
+		if sessionID := helps.CodexHeaderSessionUUID(ctx, req.Metadata); sessionID != "" {
+			return sessionID, nil
+		}
 	}
 	if isChat {
 		if apiKey := strings.TrimSpace(helps.APIKeyFromContext(ctx)); apiKey != "" {
@@ -216,6 +229,10 @@ func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req clip
 }
 
 func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, doc *ojson.Doc, auth *cliproxyauth.Auth, headerSets ...http.Header) (*http.Request, []byte, error) {
+	return e.cacheHelperDocWithInputItems(ctx, from, url, req, doc, nil, auth, headerSets...)
+}
+
+func (e *CodexExecutor) cacheHelperDocWithInputItems(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, doc *ojson.Doc, inputItems []ojson.Result, auth *cliproxyauth.Auth, headerSets ...http.Header) (*http.Request, []byte, error) {
 	var headers http.Header
 	if len(headerSets) > 0 {
 		headers = headerSets[0]
@@ -227,7 +244,11 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 	if cacheID != "" {
 		helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cacheID)
 	}
-	helps.SanitizeCodexInputItemIDsDoc(doc)
+	if inputItems != nil {
+		helps.SanitizeCodexInputItemIDsDocWithItems(doc, inputItems)
+	} else {
+		helps.SanitizeCodexInputItemIDsDoc(doc)
+	}
 	helps.FinalizePayloadDoc(ctx, doc)
 	var rawJSON []byte
 	if doc != nil {
@@ -700,7 +721,11 @@ func applyCodexCloakingHeaders(headers http.Header, cfg *config.Config, auth *cl
 	if headers == nil || cfg == nil || isCodexCloakingDisabled(cfg, auth) {
 		return
 	}
-	headers.Set("User-Agent", codexUserAgent)
+	userAgent := codexUserAgent
+	if cfgUserAgent, _ := codexHeaderDefaults(cfg, auth); cfgUserAgent != "" {
+		userAgent = cfgUserAgent
+	}
+	headers.Set("User-Agent", userAgent)
 	headers.Set("Originator", codexOriginator)
 }
 
@@ -795,14 +820,18 @@ func ensureWebSearchToolForHistoryDoc(doc *ojson.Doc, headers http.Header) bool 
 
 	if isCodexResponsesLiteRequestDoc(doc, headers) {
 		items := input.Array()
-		rebuilt := make([]string, 0, len(items))
-		for _, item := range items {
+		var dropIndices []int
+		for idx, item := range items {
 			if strings.TrimSpace(item.Get("type").String()) == "web_search_call" {
-				continue
+				dropIndices = append(dropIndices, idx)
 			}
-			rebuilt = append(rebuilt, item.Raw)
 		}
-		return doc.SetRawBytes("input", []byte("["+strings.Join(rebuilt, ",")+"]")) == nil
+		for i := len(dropIndices) - 1; i >= 0; i-- {
+			if errDel := doc.Delete("input." + strconv.Itoa(dropIndices[i])); errDel != nil {
+				return false
+			}
+		}
+		return len(dropIndices) > 0
 	}
 
 	if !tools.Exists() || !tools.IsArray() {
@@ -946,7 +975,7 @@ func normalizeCodexImageGenerationToolsDoc(doc *ojson.Doc) bool {
 	}
 	stripAtPath("tools")
 	input := doc.Get("input")
-	if input.IsArray() {
+	if input.IsArray() && (strings.Contains(input.Raw, "additional_tools") || strings.Contains(input.Raw, "\\u")) {
 		for idx, item := range input.Array() {
 			if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
 				continue
