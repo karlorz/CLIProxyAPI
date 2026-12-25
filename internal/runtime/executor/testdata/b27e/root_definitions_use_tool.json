@@ -1,0 +1,31 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "root_definitions_use_tool",
+  "notes": "Draft-07 style definitions root key and nested $ref.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "definitions": {
+        "item": {
+          "properties": {
+            "n": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "n"
+          ],
+          "type": "object"
+        }
+      },
+      "properties": {
+        "item": {
+          "$ref": "#/definitions/item"
+        }
+      },
+      "type": "object"
+    },
+    "type": "function"
+  }
+}

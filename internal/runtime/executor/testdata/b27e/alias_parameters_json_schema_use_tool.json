@@ -1,0 +1,22 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "alias_parameters_json_schema_use_tool",
+  "notes": "parametersJsonSchema alias source; responsesToolParameters fallback order check.",
+  "source_param_path": "parametersJsonSchema",
+  "tool": {
+    "name": "use_tool",
+    "parametersJsonSchema": {
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "type": "function"
+  }
+}

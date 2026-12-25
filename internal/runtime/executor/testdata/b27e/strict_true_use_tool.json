@@ -1,0 +1,23 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "strict_true_use_tool",
+  "notes": "strict:true sits beside parameters; record whether native translator copies it to Chat function.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "q": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "q"
+      ],
+      "type": "object"
+    },
+    "strict": true,
+    "type": "function"
+  }
+}

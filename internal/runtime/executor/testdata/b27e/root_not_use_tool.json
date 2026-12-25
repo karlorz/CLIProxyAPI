@@ -1,0 +1,23 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "root_not_use_tool",
+  "notes": "Root type:object with root not keyword.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "not": {
+        "required": [
+          "forbidden_key"
+        ]
+      },
+      "properties": {
+        "x": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "type": "function"
+  }
+}

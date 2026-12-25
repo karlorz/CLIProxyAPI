@@ -1,0 +1,23 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "plain_object_use_tool",
+  "notes": "Baseline object root with no combinators; should stay unchanged everywhere.",
+  "tool": {
+    "description": "SYNTHETIC tool description",
+    "name": "use_tool",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "type": "function"
+  }
+}

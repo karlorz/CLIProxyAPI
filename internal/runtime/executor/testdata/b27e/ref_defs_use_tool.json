@@ -1,0 +1,31 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "ref_defs_use_tool",
+  "notes": "Root $defs and nested $ref; $defs is itself a root key.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "$defs": {
+        "node": {
+          "properties": {
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "label"
+          ],
+          "type": "object"
+        }
+      },
+      "properties": {
+        "node": {
+          "$ref": "#/$defs/node"
+        }
+      },
+      "type": "object"
+    },
+    "type": "function"
+  }
+}

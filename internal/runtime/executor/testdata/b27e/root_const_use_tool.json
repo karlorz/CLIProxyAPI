@@ -1,0 +1,13 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "root_const_use_tool",
+  "notes": "Root const without type.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "const": "SYNTHETIC_CONST"
+    },
+    "type": "function"
+  }
+}

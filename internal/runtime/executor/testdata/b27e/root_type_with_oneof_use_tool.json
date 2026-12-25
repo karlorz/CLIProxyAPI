@@ -1,0 +1,35 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "root_type_with_oneof_use_tool",
+  "notes": "Root HAS type:object but also root oneOf; distinguishes object-type rule from root-keyword allowlist.",
+  "tool": {
+    "description": "SYNTHETIC tool description",
+    "name": "use_tool",
+    "parameters": {
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "by_id"
+          ]
+        },
+        {
+          "required": [
+            "by_name"
+          ]
+        }
+      ],
+      "properties": {
+        "by_id": {
+          "type": "string"
+        },
+        "by_name": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "type": "function"
+  }
+}

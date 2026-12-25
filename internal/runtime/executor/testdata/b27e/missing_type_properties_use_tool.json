@@ -1,0 +1,20 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "missing_type_properties_use_tool",
+  "notes": "Missing root type but properties/required present; harness must not invent type:object.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
+    "type": "function"
+  }
+}

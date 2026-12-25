@@ -1,0 +1,28 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "nested_oneof_in_property_use_tool",
+  "notes": "Root type:object without root combinators; oneOf nested inside property only.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "properties": {
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "type": "function"
+  }
+}

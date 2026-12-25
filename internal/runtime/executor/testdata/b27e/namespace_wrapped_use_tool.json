@@ -1,0 +1,37 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "namespace_wrapped_use_tool",
+  "namespace": "functions",
+  "notes": "Namespace functions child use_tool flattens to functions__use_tool on Chat wire.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "oneOf": [
+        {
+          "properties": {
+            "by_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "by_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by_name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "type": "function"
+  }
+}

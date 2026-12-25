@@ -1,0 +1,13 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "root_string_type_use_tool",
+  "notes": "Explicit non-object root type string.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "type": "string"
+    },
+    "type": "function"
+  }
+}

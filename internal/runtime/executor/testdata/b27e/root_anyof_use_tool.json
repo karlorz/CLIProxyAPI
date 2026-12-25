@@ -1,0 +1,33 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "root_anyof_use_tool",
+  "notes": "Root type:object with root anyOf.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "anyOf": [
+        {
+          "required": [
+            "a"
+          ]
+        },
+        {
+          "required": [
+            "b"
+          ]
+        }
+      ],
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "type": "function"
+  }
+}

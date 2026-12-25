@@ -1,0 +1,14 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": false,
+  "id": "empty_name_malformed_tool",
+  "notes": "Blank name skipped by walkResponsesToolDeclarations on Responses lanes; Chat passthrough leaves raw tools unchanged.",
+  "tool": {
+    "name": "   ",
+    "parameters": {
+      "properties": {},
+      "type": "object"
+    },
+    "type": "function"
+  }
+}

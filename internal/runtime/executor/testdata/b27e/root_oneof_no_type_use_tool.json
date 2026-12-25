@@ -1,0 +1,39 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "root_oneof_no_type_use_tool",
+  "notes": "Root lacks type:object and has root oneOf; parameters copied raw by native translator.",
+  "tool": {
+    "description": "SYNTHETIC tool description",
+    "name": "use_tool",
+    "parameters": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by_name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "type": "function"
+  }
+}

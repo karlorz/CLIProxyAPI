@@ -1,0 +1,33 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "root_allof_use_tool",
+  "notes": "Root allOf conjunction without root type.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "allOf": [
+        {
+          "properties": {
+            "x": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "x"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "y": {
+              "type": "number"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "type": "function"
+  }
+}

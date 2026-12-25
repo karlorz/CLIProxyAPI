@@ -1,0 +1,17 @@
+{
+  "expect_present_chat": true,
+  "expect_present_responses": true,
+  "id": "root_enum_use_tool",
+  "notes": "Root enum with non-object type string.",
+  "tool": {
+    "name": "use_tool",
+    "parameters": {
+      "enum": [
+        "alpha",
+        "beta"
+      ],
+      "type": "string"
+    },
+    "type": "function"
+  }
+}
