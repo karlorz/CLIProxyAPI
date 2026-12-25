@@ -350,13 +350,14 @@ func b27eDecodeMap(t *testing.T, raw []byte) map[string]any {
 	return m
 }
 
-func b27eBuildChatPayload(model string, temperature any, withTemp bool, tools []map[string]any) []byte {
+func b27eBuildChatPayload(model string, temperature any, withTemp bool, stream bool, tools []map[string]any) []byte {
 	m := map[string]any{
 		"model": model,
 		"messages": []any{
 			map[string]any{"role": "user", "content": "SYNTHETIC user prompt"},
 		},
 		"max_tokens": 16,
+		"stream":     stream,
 	}
 	if withTemp {
 		m["temperature"] = temperature
@@ -368,7 +369,7 @@ func b27eBuildChatPayload(model string, temperature any, withTemp bool, tools []
 	return b
 }
 
-func b27eBuildResponsesPayload(model string, temperature any, withTemp bool, topTools []map[string]any, additionalTools []map[string]any) []byte {
+func b27eBuildResponsesPayload(model string, temperature any, withTemp bool, stream bool, topTools []map[string]any, additionalTools []map[string]any) []byte {
 	input := []any{
 		map[string]any{
 			"type": "message",
@@ -385,6 +386,7 @@ func b27eBuildResponsesPayload(model string, temperature any, withTemp bool, top
 		"model":             model,
 		"input":             input,
 		"max_output_tokens": 16,
+		"stream":            stream,
 	}
 	if withTemp {
 		m["temperature"] = temperature
@@ -550,9 +552,9 @@ func TestB27EOpenAICompatFinalWire(t *testing.T) {
 					t.Run(sh.name, func(t *testing.T) {
 						var payload []byte
 						if sh.src == sdktranslator.FormatOpenAI {
-							payload = b27eBuildChatPayload(b27eTempModel, 0.7, sh.withTmp, nil)
+							payload = b27eBuildChatPayload(b27eTempModel, 0.7, sh.withTmp, sh.stream, nil)
 						} else {
-							payload = b27eBuildResponsesPayload(b27eTempModel, 0.7, sh.withTmp, nil, nil)
+							payload = b27eBuildResponsesPayload(b27eTempModel, 0.7, sh.withTmp, sh.stream, nil, nil)
 						}
 						res := b27eRunExecutor(t, rs.cfg, b27eTempModel, payload, sh.src, sh.stream, 0)
 						resRow := b27eTempCaseResult{
@@ -569,7 +571,7 @@ func TestB27EOpenAICompatFinalWire(t *testing.T) {
 						if res.Err != nil {
 							resRow.ExecutorErr = res.Err.Error()
 						}
-						if res.Err == nil && len(res.WireBody) > 0 {
+						if len(res.WireBody) > 0 {
 							wm := b27eDecodeMap(t, res.WireBody)
 							tv, exists := wm["temperature"]
 							resRow.WireTempPresent = exists
@@ -698,7 +700,7 @@ func TestB27EOpenAICompatFinalWire(t *testing.T) {
 							chatTool := map[string]any{"type": "function", "function": fn}
 							expectedPresent = fx.ExpectPresentChat
 							expectedName, _ = fx.Tool["name"].(string)
-							payload = b27eBuildChatPayload(b27eSchemaModel, nil, false, []map[string]any{chatTool, anchorToolChat})
+							payload = b27eBuildChatPayload(b27eSchemaModel, nil, false, ln.stream, []map[string]any{chatTool, anchorToolChat})
 						} else {
 							responsesDecl := fx.Tool
 							var respTools []map[string]any
@@ -714,9 +716,9 @@ func TestB27EOpenAICompatFinalWire(t *testing.T) {
 							expectedPresent = fx.ExpectPresentResponses
 							expectedName = b27eExpectedResponsesWireName(fx)
 							if strings.Contains(ln.lane, "lite_additional_tools") {
-								payload = b27eBuildResponsesPayload(b27eSchemaModel, nil, false, nil, append(respTools, anchorToolResp))
+								payload = b27eBuildResponsesPayload(b27eSchemaModel, nil, false, ln.stream, nil, append(respTools, anchorToolResp))
 							} else {
-								payload = b27eBuildResponsesPayload(b27eSchemaModel, nil, false, append(respTools, anchorToolResp), nil)
+								payload = b27eBuildResponsesPayload(b27eSchemaModel, nil, false, ln.stream, append(respTools, anchorToolResp), nil)
 							}
 						}
 
@@ -985,9 +987,9 @@ func TestB27EOpenAICompatFinalWire(t *testing.T) {
 		for _, tc := range cases {
 			var payload []byte
 			if tc.src == sdktranslator.FormatOpenAI {
-				payload = b27eBuildChatPayload(tc.model, 0.7, true, nil)
+				payload = b27eBuildChatPayload(tc.model, 0.7, true, tc.strm, nil)
 			} else {
-				payload = b27eBuildResponsesPayload(tc.model, 0.7, true, nil, nil)
+				payload = b27eBuildResponsesPayload(tc.model, 0.7, true, tc.strm, nil, nil)
 			}
 			res := b27eRunExecutor(t, cfg, tc.model, payload, tc.src, tc.strm, http.StatusBadRequest)
 			row := b27eErrorPropResult{

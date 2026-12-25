@@ -23,7 +23,7 @@ type b27eFailOpenCase struct {
 	Pass       bool     `json:"pass"`
 }
 
-func b27eWriteFailOpenSummary(t *testing.T, rows []b27eFailOpenCase) {
+func b27eWriteFailOpenSummary(t *testing.T, filename string, rows []b27eFailOpenCase) {
 	t.Helper()
 	out := os.Getenv("B27E_SUMMARY_OUT")
 	if out == "" {
@@ -34,7 +34,7 @@ func b27eWriteFailOpenSummary(t *testing.T, rows []b27eFailOpenCase) {
 		t.Errorf("marshal fail-open summary: %v", err)
 		return
 	}
-	path := filepath.Join(filepath.Dir(out), "b27e-pluginhost-normalizer-summary.json")
+	path := filepath.Join(filepath.Dir(out), filename)
 	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
 		t.Errorf("write fail-open summary: %v", err)
 	}
@@ -52,7 +52,7 @@ func b27eFusedSubset(host *Host, ids ...string) []string {
 
 func TestB27ENormalizerErrorAndEmptyFailOpen(t *testing.T) {
 	rows := []b27eFailOpenCase{}
-	defer func() { b27eWriteFailOpenSummary(t, rows) }()
+	defer func() { b27eWriteFailOpenSummary(t, "b27e-pluginhost-norm-error-empty.json", rows) }()
 
 	var order []string
 	host := newHostWithRecords(
@@ -117,7 +117,7 @@ func TestB27ENormalizerErrorAndEmptyFailOpen(t *testing.T) {
 
 func TestB27ENormalizerPanicFusesAndFailsOpenForCurrentCall(t *testing.T) {
 	rows := []b27eFailOpenCase{}
-	defer func() { b27eWriteFailOpenSummary(t, rows) }()
+	defer func() { b27eWriteFailOpenSummary(t, "b27e-pluginhost-norm-panic.json", rows) }()
 
 	var panicCount atomic.Int32
 	order := []string{}
