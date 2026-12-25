@@ -52,6 +52,39 @@ jobs:
           go build -o test-output-solaris ./cmd/server
           rm -f test-output-solaris
 
+
+  b27e-fakewire:
+    if: github.head_ref != 'bot/release-pr'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check formatting of B27E test sources
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l internal/runtime/executor/openai_compat_b27e_fakewire_test.go sdk/translator/b27e_hook_order_test.go internal/pluginhost/b27e_normalizer_failopen_test.go)"
+      - name: Run B27E offline final-wire and hook-semantics tests
+        env:
+          B27E_SUMMARY_OUT: ${{ github.workspace }}/b27e-fakewire-summary.json
+        run: |
+          set -euo pipefail
+          go test -v -count=1 -timeout 10m -run '^TestB27E' ./internal/runtime/executor/ ./sdk/translator/ ./internal/pluginhost/ 2>&1 | tee b27e-go-test.log
+      - name: Upload B27E offline receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b27e-fakewire-offline-receipts
+          path: |
+            b27e-*.json
+            b27e-go-test.log
+          if-no-files-found: warn
+          retention-days: 14
+
   ops-kr01-fork-release:
     if: github.head_ref != 'bot/release-pr'
     runs-on: ubuntu-latest
