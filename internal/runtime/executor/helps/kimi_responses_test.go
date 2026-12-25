@@ -406,7 +406,11 @@ func TestNormalizeKimiResponsesInputOrphanToolOutputs(t *testing.T) {
 		if items[2].Get("type").String() != "message" || items[2].Get("role").String() != "user" {
 			t.Errorf("items[2] = %s, want user message for empty call_id output", items[2].Raw)
 		}
-		if got := items[2].Get("content").Array()[0].Get("text").String(); got != "Tool output from send_message_to_thread:\nstandalone" {
+		content := items[2].Get("content").Array()
+		if len(content) != 1 || content[0].Get("type").String() != "input_text" {
+			t.Fatalf("items[2].content = %s, want single input_text part", items[2].Get("content").Raw)
+		}
+		if got := content[0].Get("text").String(); got != "Tool output from send_message_to_thread:\nstandalone" {
 			t.Errorf("items[2] text = %q, want standalone text", got)
 		}
 		if items[3].Get("type").String() != "function_call_output" || items[3].Get("call_id").String() != "call_prev" {
@@ -451,7 +455,11 @@ func TestNormalizeKimiResponsesInputOrphanToolOutputs(t *testing.T) {
 		if items[4].Get("type").String() != "message" || items[4].Get("role").String() != "user" {
 			t.Errorf("items[4] = %s, want rewritten orphan user message", items[4].Raw)
 		}
-		if got := items[4].Get("content").Array()[0].Get("text").String(); got != "Tool output from send_message_to_thread:\nstandalone card" {
+		content := items[4].Get("content").Array()
+		if len(content) != 1 || content[0].Get("type").String() != "input_text" {
+			t.Fatalf("items[4].content = %s, want single input_text part", items[4].Get("content").Raw)
+		}
+		if got := content[0].Get("text").String(); got != "Tool output from send_message_to_thread:\nstandalone card" {
 			t.Errorf("items[4] text = %q, want standalone card text", got)
 		}
 		if items[5].Get("role").String() != "developer" {
@@ -468,7 +476,7 @@ func TestNormalizeKimiResponsesInputOrphanToolOutputs(t *testing.T) {
 	})
 
 	t.Run("custom tool output without call_id and empty fallback", func(t *testing.T) {
-		inputJSON := []byte(`{"model":"k3.1-pro","input":[{"type":"custom_tool_call_output","id":"ctco_1","name":"custom_lookup","output":"lookup done"},{"type":"custom_tool_call_output","id":"ctco_empty"}]}`)
+		inputJSON := []byte(`{"model":"k3.1-pro","input":[{"type":"custom_tool_call_output","name":"custom_lookup","output":"lookup done"},{"type":"custom_tool_call_output"}]}`)
 		normalized, errNormalize := NormalizeKimiResponsesInput(inputJSON)
 		if errNormalize != nil {
 			t.Fatalf("NormalizeKimiResponsesInput error = %v", errNormalize)
@@ -477,13 +485,24 @@ func TestNormalizeKimiResponsesInputOrphanToolOutputs(t *testing.T) {
 		if len(items) != 2 {
 			t.Fatalf("expected 2 items, got %d", len(items))
 		}
-		if got := items[0].Get("content").Array()[0].Get("text").String(); got != "Tool output from custom_lookup:\nlookup done" {
+		if items[0].Get("type").String() != "message" || items[0].Get("role").String() != "user" {
+			t.Errorf("items[0] = %s, want user message", items[0].Raw)
+		}
+		content0 := items[0].Get("content").Array()
+		if len(content0) != 1 || content0[0].Get("type").String() != "input_text" {
+			t.Fatalf("items[0].content = %s, want single input_text part", items[0].Get("content").Raw)
+		}
+		if got := content0[0].Get("text").String(); got != "Tool output from custom_lookup:\nlookup done" {
 			t.Errorf("items[0] text = %q, want custom lookup text", got)
 		}
 		if items[1].Get("type").String() != "message" || items[1].Get("role").String() != "user" {
 			t.Errorf("items[1] = %s, want user message", items[1].Raw)
 		}
-		if got := items[1].Get("content").Array()[0].Get("text").String(); got != "Tool output from tool:\n(empty)" {
+		content1 := items[1].Get("content").Array()
+		if len(content1) != 1 || content1[0].Get("type").String() != "input_text" {
+			t.Fatalf("items[1].content = %s, want single input_text part", items[1].Get("content").Raw)
+		}
+		if got := content1[0].Get("text").String(); got != "Tool output from tool:\n(empty)" {
 			t.Errorf("items[1] text = %q, want empty fallback text", got)
 		}
 	})
