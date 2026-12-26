@@ -1,0 +1,81 @@
+# SOURCE-ONLY DRAFT. Not installed in the repository.
+# CHIEF-C3-SOURCE-REVIEW-CORRECTIONS-20261226
+# Tested source SHA (C2): 319983b0a3401a7cc694fdf98083547a9bc62376
+# Workflow-file SHA is independent of tested source SHA.
+#
+# Action pins verified 2026-12-26T08:28:48Z:
+#   git ls-remote https://github.com/actions/checkout.git refs/tags/v4
+#     -> 11d5960a326750d5838078e36cf38b85af677262
+#   gh api repos/actions/checkout/git/commits/11d5960a326750d5838078e36cf38b85af677262
+#     -> commit (parents present; git/tags 404)
+#   git ls-remote https://github.com/actions/setup-go.git refs/tags/v5
+#     -> 40f1582b2485089dde7abd97c1529aa768e1baff
+#   gh api repos/actions/setup-go/git/commits/40f1582b2485089dde7abd97c1529aa768e1baff
+#     -> commit (parents present; git/tags 404)
+#
+# concurrency.group is a stable per-workflow + approved-source constant.
+# It serializes overlapping runs of this draft; it does not prevent a later
+# separately authorized dispatch. run_attempt==1 refuses GitHub reruns of the
+# same run_id; it is not a new-dispatch lock.
+
+name: c3-ws-bounded-ci
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Must equal 319983b0a3401a7cc694fdf98083547a9bc62376
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: c3-ws-bounded-ci-319983b0a3401a7cc694fdf98083547a9bc62376
+  cancel-in-progress: false
+
+env:
+  ALLOWED_REPO: karlorz/CLIProxyAPI
+  ALLOWED_SOURCE_SHA: 319983b0a3401a7cc694fdf98083547a9bc62376
+
+jobs:
+  focused-ws-tests:
+    name: focused-ws-tests
+    if: github.event_name == 'workflow_dispatch' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fail closed on repo, attempt, and SHA allowlist
+        env:
+          WANT_SHA: ${{ github.event.inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "${GITHUB_EVENT_NAME}" = "workflow_dispatch"
+          test "${GITHUB_RUN_ATTEMPT}" = "1"
+          test "${GITHUB_REPOSITORY}" = "${ALLOWED_REPO}"
+          test "${WANT_SHA}" = "${ALLOWED_SOURCE_SHA}"
+
+      - name: Checkout exact allowed source SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 319983b0a3401a7cc694fdf98083547a9bc62376
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify HEAD equals allowed source SHA before project tests
+        run: |
+          set -euo pipefail
+          GOT="$(git rev-parse HEAD)"
+          test "${GOT}" = "${ALLOWED_SOURCE_SHA}"
+
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Focused race tests (C1 filter)
+        run: |
+          set -euo pipefail
+          go test -race ./internal/pluginhost ./sdk/api/handlers ./sdk/api/handlers/openai ./internal/api -run 'LocalRequiredTransform|StreamTransform|StreamChunkRequired' -count=1
