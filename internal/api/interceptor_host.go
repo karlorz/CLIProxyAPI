@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -87,6 +88,17 @@ func (h *delegatedInterceptorHost) InterceptResponseExcept(ctx context.Context, 
 }
 
 // InterceptStreamChunk delegates to the embedder's host.
+func (h *delegatedInterceptorHost) InterceptStreamChunkRequired(ctx context.Context, req pluginapi.StreamChunkInterceptRequest, skipPluginID string) (pluginapi.StreamChunkInterceptResponse, error) {
+	if reqHost, ok := h.primary.(requiredStreamChunkHostForDelegation); ok {
+		return reqHost.InterceptStreamChunkRequired(ctx, req, skipPluginID)
+	}
+	return pluginapi.StreamChunkInterceptResponse{}, errors.New("primary interceptor host lacks required stream transform support")
+}
+
+type requiredStreamChunkHostForDelegation interface {
+	InterceptStreamChunkRequired(context.Context, pluginapi.StreamChunkInterceptRequest, string) (pluginapi.StreamChunkInterceptResponse, error)
+}
+
 func (h *delegatedInterceptorHost) InterceptStreamChunk(ctx context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
 	return h.primary.InterceptStreamChunk(ctx, req)
 }

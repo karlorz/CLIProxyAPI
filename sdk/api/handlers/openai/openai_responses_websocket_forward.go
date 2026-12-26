@@ -111,6 +111,29 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			errMsg = sanitizeResponsesStreamErrorMessage(errMsg)
 		}
 		h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsg)
+		if isLocalRequiredTransformFailureMessage(errMsg) {
+			if turnEnded {
+				cancel(errMsg.Error)
+				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, websocket.ErrCloseSent
+			}
+			turnEnded = true
+			payload, errBuild := buildResponsesWebsocketErrorPayload(&interfaces.ErrorMessage{
+				StatusCode: http.StatusBadGateway,
+				Error:      errors.New(handlers.LocalRequiredTransformFailurePublicMessage),
+			})
+			if errBuild != nil {
+				payload = nil
+			}
+			_, errClose := writer.closeForLocalRequiredTransformFailure(payload)
+			if wsTimelineLog != nil {
+				appendWebsocketTimelineDisconnect(wsTimelineLog, errMsg.Error, time.Now())
+			}
+			cancel(errMsg.Error)
+			if errClose != nil {
+				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, errClose
+			}
+			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, websocket.ErrCloseSent
+		}
 		if opts.suppressError != nil && opts.suppressError(errMsg) {
 			cancel(errMsg.Error)
 			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, nil
@@ -714,6 +737,10 @@ func isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload []byte) bo
 		}
 	}
 	return false
+}
+
+func isLocalRequiredTransformFailureMessage(errMsg *interfaces.ErrorMessage) bool {
+	return errMsg != nil && handlers.IsLocalRequiredTransformFailureError(errMsg.Error)
 }
 
 func writeResponsesWebsocketTerminalError(

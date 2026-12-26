@@ -114,6 +114,7 @@ type pluginLoadResult struct {
 
 type Host struct {
 	applyMu                            chan struct{}
+	streamTransformLedger              *streamTransformLedger
 	mu                                 sync.Mutex
 	loader                             pluginLoader
 	loaded                             map[string]*loadedPlugin

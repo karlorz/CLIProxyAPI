@@ -115,15 +115,20 @@ func guardedCall[T any](ctx context.Context, c *guardedPluginClient, invoke func
 	var zero T
 	inner, errAcquire := c.acquire()
 	if errAcquire != nil {
+		abortStreamTransformLeaseBeforeNative(ctx)
 		return zero, errAcquire
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	onFinish := claimPluginCallFinish(ctx)
+	leaseRelease := claimStreamTransformLeaseForNative(ctx)
 	result := make(chan guardedPluginCallResult[T], 1)
 	go func() {
 		defer c.release()
+		if leaseRelease != nil {
+			defer leaseRelease()
+		}
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				if onFinish != nil {

@@ -163,15 +163,24 @@ func (s *responsesWebsocketActiveTurnDisconnectState) hasAlternativeTarget(h *Op
 	return h.responsesWebsocketHasAlternativeReplayTarget(s.ctx, s.modelName, s.requestJSON, failedAuthID)
 }
 
+// unsizedPlaceholderLocalTransformTerminalTimeout bounds lock wait, terminal payload
+// write, and close frame for a local required-transform failure. It is an unsized source
+// proposal pending later execution and sizing evidence, not a validated live setting.
+const unsizedPlaceholderLocalTransformTerminalTimeout = 5 * time.Second
+
 type responsesWebsocketWriter struct {
-	conn    *websocket.Conn
-	writeMu sync.Mutex
-	closing atomic.Bool
-	pinging atomic.Bool
+	conn                        *websocket.Conn
+	writeMu                     sync.Mutex
+	closing                     atomic.Bool
+	pinging                     atomic.Bool
+	localTransformTerminalBound time.Duration
 }
 
 func newResponsesWebsocketWriter(conn *websocket.Conn) *responsesWebsocketWriter {
-	return &responsesWebsocketWriter{conn: conn}
+	return &responsesWebsocketWriter{
+		conn:                        conn,
+		localTransformTerminalBound: unsizedPlaceholderLocalTransformTerminalTimeout,
+	}
 }
 
 // closeForUpstreamError sends a best-effort close frame without waiting behind
@@ -385,6 +394,74 @@ func (w *responsesWebsocketWriter) closeWithPayloadAndCloseFrame(payload []byte,
 		return false, errWrite
 	}
 	return true, errClose
+}
+
+// closeForLocalRequiredTransformFailure makes one bounded best-effort attempt to write a
+// sanitized local error payload plus close frame and always closes the socket. Its bool
+// result reports local write success only and never guarantees peer/client receipt.
+func (w *responsesWebsocketWriter) closeForLocalRequiredTransformFailure(payload []byte) (bool, error) {
+	if w == nil || w.conn == nil {
+		return false, nil
+	}
+	if !w.closing.CompareAndSwap(false, true) {
+		return false, nil
+	}
+	bound := w.localTransformTerminalBound
+	if bound <= 0 {
+		bound = unsizedPlaceholderLocalTransformTerminalTimeout
+	}
+	deadline := time.Now().Add(bound)
+
+	locked := w.writeMu.TryLock()
+	if !locked {
+		timer := time.NewTimer(time.Until(deadline))
+		// Poll cadence only (not a timeout); total lock wait stays bounded by deadline.
+		ticker := time.NewTicker(time.Millisecond)
+		defer timer.Stop()
+		defer ticker.Stop()
+	lockLoop:
+		for !locked {
+			select {
+			case <-timer.C:
+				break lockLoop
+			case <-ticker.C:
+				locked = w.writeMu.TryLock()
+			}
+		}
+	}
+	if !locked {
+		return false, w.conn.Close()
+	}
+	defer w.writeMu.Unlock()
+
+	if !time.Now().Before(deadline) {
+		return false, w.conn.Close()
+	}
+	if errSet := w.conn.SetWriteDeadline(deadline); errSet != nil {
+		_ = w.conn.Close()
+		return false, errSet
+	}
+	var errWrite error
+	if len(payload) > 0 {
+		errWrite = w.conn.WriteMessage(websocket.TextMessage, payload)
+	}
+	if errWrite != nil {
+		_ = w.conn.Close()
+		return false, errWrite
+	}
+	if !time.Now().Before(deadline) {
+		return false, w.conn.Close()
+	}
+	closePayload := websocket.FormatCloseMessage(websocket.CloseInternalServerErr, truncateWebsocketCloseReason("required local transform failed", wsCloseReasonMaxBytes))
+	errFrame := w.conn.WriteControl(websocket.CloseMessage, closePayload, deadline)
+	errClose := w.conn.Close()
+	if errFrame != nil {
+		return false, errFrame
+	}
+	if errClose != nil {
+		return len(payload) > 0, errClose
+	}
+	return len(payload) > 0, nil
 }
 
 func (w *responsesWebsocketWriter) closeForUpstreamDisconnect(err error, wsTimelineLog ...websocketTimelineAppender) bool {
