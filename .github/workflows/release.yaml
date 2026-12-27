@@ -649,4 +649,8 @@ jobs:
         run: |
           python3 ops/kr01-fork-release/pipeline.py publish
           gh release upload "$RELEASE_TAG" dist/kr01-manifest.json
-          gh release edit "$RELEASE_TAG" --draft=false --latest
+          if [ "$RELEASE_TAG" = "v8.1.38-2" ]; then
+            gh release edit "$RELEASE_TAG" --draft=false --latest=false
+          else
+            gh release edit "$RELEASE_TAG" --draft=false --latest
+          fi

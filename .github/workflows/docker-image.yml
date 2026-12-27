@@ -64,6 +64,21 @@ jobs:
             echo "COMMIT=$(git rev-parse --short HEAD)"
             echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "${GITHUB_ENV}"
+      - name: Resolve image tags (amd64)
+        id: image_tags
+        run: |
+          {
+            echo "tags<<EOF"
+            # Kimi v8.1.38-2 is an explicitly pinned production candidate.
+            # Do not alter global latest aliases for this one release.
+            if [ "${VERSION}" != "v8.1.38-2" ]; then
+              echo "${DOCKERHUB_REPO}:latest-amd64"
+              echo "${GHCR_REPO}:latest-amd64"
+            fi
+            echo "${DOCKERHUB_REPO}:${VERSION}-amd64"
+            echo "${GHCR_REPO}:${VERSION}-amd64"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
       - name: Build and push (amd64)
         uses: docker/build-push-action@v6
         with:
@@ -74,11 +89,7 @@ jobs:
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.COMMIT }}
             BUILD_DATE=${{ env.BUILD_DATE }}
-          tags: |
-            ${{ env.DOCKERHUB_REPO }}:latest-amd64
-            ${{ env.DOCKERHUB_REPO }}:${{ env.VERSION }}-amd64
-            ${{ env.GHCR_REPO }}:latest-amd64
-            ${{ env.GHCR_REPO }}:${{ env.VERSION }}-amd64
+          tags: ${{ steps.image_tags.outputs.tags }}
 
   docker_arm64:
     runs-on: ubuntu-24.04-arm
@@ -123,6 +134,21 @@ jobs:
             echo "COMMIT=$(git rev-parse --short HEAD)"
             echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "${GITHUB_ENV}"
+      - name: Resolve image tags (arm64)
+        id: image_tags
+        run: |
+          {
+            echo "tags<<EOF"
+            # Kimi v8.1.38-2 is an explicitly pinned production candidate.
+            # Do not alter global latest aliases for this one release.
+            if [ "${VERSION}" != "v8.1.38-2" ]; then
+              echo "${DOCKERHUB_REPO}:latest-arm64"
+              echo "${GHCR_REPO}:latest-arm64"
+            fi
+            echo "${DOCKERHUB_REPO}:${VERSION}-arm64"
+            echo "${GHCR_REPO}:${VERSION}-arm64"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
       - name: Build and push (arm64)
         uses: docker/build-push-action@v6
         with:
@@ -133,11 +159,7 @@ jobs:
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.COMMIT }}
             BUILD_DATE=${{ env.BUILD_DATE }}
-          tags: |
-            ${{ env.DOCKERHUB_REPO }}:latest-arm64
-            ${{ env.DOCKERHUB_REPO }}:${{ env.VERSION }}-arm64
-            ${{ env.GHCR_REPO }}:latest-arm64
-            ${{ env.GHCR_REPO }}:${{ env.VERSION }}-arm64
+          tags: ${{ steps.image_tags.outputs.tags }}
 
   docker_manifest:
     runs-on: ubuntu-latest
@@ -180,18 +202,22 @@ jobs:
           } >> "${GITHUB_ENV}"
       - name: Create and push multi-arch manifests
         run: |
-          docker buildx imagetools create \
-            --tag "${DOCKERHUB_REPO}:latest" \
-            "${DOCKERHUB_REPO}:latest-amd64" \
-            "${DOCKERHUB_REPO}:latest-arm64"
+          if [ "${VERSION}" != "v8.1.38-2" ]; then
+            docker buildx imagetools create \
+              --tag "${DOCKERHUB_REPO}:latest" \
+              "${DOCKERHUB_REPO}:latest-amd64" \
+              "${DOCKERHUB_REPO}:latest-arm64"
+          fi
           docker buildx imagetools create \
             --tag "${DOCKERHUB_REPO}:${VERSION}" \
             "${DOCKERHUB_REPO}:${VERSION}-amd64" \
             "${DOCKERHUB_REPO}:${VERSION}-arm64"
-          docker buildx imagetools create \
-            --tag "${GHCR_REPO}:latest" \
-            "${GHCR_REPO}:latest-amd64" \
-            "${GHCR_REPO}:latest-arm64"
+          if [ "${VERSION}" != "v8.1.38-2" ]; then
+            docker buildx imagetools create \
+              --tag "${GHCR_REPO}:latest" \
+              "${GHCR_REPO}:latest-amd64" \
+              "${GHCR_REPO}:latest-arm64"
+          fi
           docker buildx imagetools create \
             --tag "${GHCR_REPO}:${VERSION}" \
             "${GHCR_REPO}:${VERSION}-amd64" \
@@ -227,7 +253,9 @@ jobs:
             return 0
           }
 
-          delete_tag "latest-amd64"
-          delete_tag "latest-arm64"
+          if [ "${VERSION}" != "v8.1.38-2" ]; then
+            delete_tag "latest-amd64"
+            delete_tag "latest-arm64"
+          fi
           delete_tag "${VERSION}-amd64"
           delete_tag "${VERSION}-arm64"
