@@ -1071,6 +1071,12 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		errCause = errMsg.Error
 	}
 	body := handlers.BuildErrorResponseBodyWithError(status, errText, errCause)
+	// The Kimi semantic guard is a host-native request-scope plugin
+	// termination, not a provider error. Preserve only its closed, canonical
+	// redacted WS contract; the general provider error path stays unchanged.
+	if guardedBody := kimiGuardWebsocketDirectErrorBody(errMsg); guardedBody != nil {
+		body = guardedBody
+	}
 	if isResponsesWebsocketAllCoolingOverloadError(errCause) {
 		// Return a canonical sanitized overload error object rather than copying
 		// a raw historical error payload captured from another caller's request.
