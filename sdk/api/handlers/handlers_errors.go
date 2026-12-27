@@ -217,6 +217,7 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 	}
 
 	body := buildErrorResponseBodyWithError(status, errText, errCause, statusOverridden)
+	body = RedactUntrustedKimiGuardHTTPError(body)
 	// Append first to preserve upstream response logs, then drop duplicate payloads if already recorded.
 	var previous []byte
 	if existing, exists := c.Get("API_RESPONSE"); exists {
@@ -281,6 +282,11 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 		}
 	}
 	body := bytes.Clone(msg.Body)
+	if native := KimiGuardNativeDirectErrorBody(msg); native != nil {
+		body = native
+	} else {
+		body = RedactUntrustedKimiGuardHTTPError(body)
+	}
 	appendAPIResponse(c, body)
 	if !c.Writer.Written() && c.Writer.Header().Get("Content-Type") == "" {
 		c.Writer.Header().Set("Content-Type", "application/json")

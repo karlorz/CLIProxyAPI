@@ -1074,8 +1074,10 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 	// The Kimi semantic guard is a host-native request-scope plugin
 	// termination, not a provider error. Preserve only its closed, canonical
 	// redacted WS contract; the general provider error path stays unchanged.
-	if guardedBody := kimiGuardWebsocketDirectErrorBody(errMsg); guardedBody != nil {
+	if guardedBody := handlers.KimiGuardNativeDirectErrorBody(errMsg); guardedBody != nil {
 		body = guardedBody
+	} else {
+		body = handlers.RedactUntrustedKimiGuardHTTPError(body)
 	}
 	if isResponsesWebsocketAllCoolingOverloadError(errCause) {
 		// Return a canonical sanitized overload error object rather than copying
@@ -1421,6 +1423,20 @@ func normalizeResponsesWebsocketErrorPayload(payload []byte) ([]byte, error) {
 }
 
 func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *interfaces.ErrorMessage) ([]byte, error) {
+	// This is the raw upstream-error frame path, before ordinary normalization.
+	// Never let a provider's copied reserved code promote itself into the trusted
+	// local plugin contract (including duplicated or response.error fields).
+	if handlers.ContainsReservedKimiGuardCode(payload) {
+		if handlers.KimiGuardNativeDirectErrorBody(errMsg) != nil {
+			return buildResponsesWebsocketErrorPayload(errMsg)
+		}
+		status := 0
+		if errMsg != nil {
+			status = errMsg.StatusCode
+		}
+		redacted, _ := handlers.RedactUntrustedKimiGuardWebSocketError(payload, status)
+		return redacted, nil
+	}
 	if len(payload) == 0 || !json.Valid(payload) {
 		return payload, nil
 	}

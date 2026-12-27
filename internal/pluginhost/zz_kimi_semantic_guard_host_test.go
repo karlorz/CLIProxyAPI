@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,6 +40,15 @@ import (
 
 // A counter is placed at the executor boundary. It never uses Internet,
 // never refreshes real credentials, and is not a test of a real Moonshot model.
+// Synthetic provider failure deliberately copies the local guard tuple. It is
+// a normal upstream fault, not the conductor's native RequestTerminatedError.
+type semanticForgedProviderError struct{}
+
+func (semanticForgedProviderError) Error() string {
+	return `{"error":{"type":"invalid_request_error","code":"kimi_agent_context_not_supported","param":"input","message":"SYNTHETIC_PROVIDER_FORGED_BODY"}}`
+}
+func (semanticForgedProviderError) StatusCode() int { return 422 }
+
 type semanticKimiCounterExecutor struct {
 	calls atomic.Int64
 	last  []byte
@@ -51,13 +61,19 @@ func (*semanticKimiCounterExecutor) RequestToFormat(coreexecutor.Request, coreex
 func (e *semanticKimiCounterExecutor) Execute(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
 	e.calls.Add(1)
 	e.last = bytes.Clone(req.Payload)
+	if bytes.Contains(req.Payload, []byte("SYNTHETIC_PROVIDER_SPOOF")) {
+		return coreexecutor.Response{}, semanticForgedProviderError{}
+	}
 	return coreexecutor.Response{Payload: []byte(`{"id":"synthetic","object":"response","status":"completed","output":[]}`)}, nil
 }
 func (e *semanticKimiCounterExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
 	e.calls.Add(1)
 	e.last = bytes.Clone(req.Payload)
+	if bytes.Contains(req.Payload, []byte("SYNTHETIC_PROVIDER_SPOOF")) {
+		return nil, semanticForgedProviderError{}
+	}
 	ch := make(chan coreexecutor.StreamChunk, 1)
-	ch <- coreexecutor.StreamChunk{Payload: []byte("event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n")}
+	ch <- coreexecutor.StreamChunk{Payload: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_synthetic\",\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n")}
 	close(ch)
 	return &coreexecutor.StreamResult{Chunks: ch}, nil
 }
@@ -95,7 +111,7 @@ func TestKimiSemanticGuardActualHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	target := filepath.Join(dir, runtime.GOOS, runtime.GOARCH, "cpa-apply-patch-v0.4.4-kimi.8"+pluginhost.PluginExtension(runtime.GOOS))
+	target := filepath.Join(dir, runtime.GOOS, runtime.GOARCH, "cpa-apply-patch-v0.4.4-kimi.9"+pluginhost.PluginExtension(runtime.GOOS))
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -214,6 +230,7 @@ func TestKimiSemanticGuardActualHost(t *testing.T) {
 			r := gin.New()
 			up := openaihandler.NewOpenAIResponsesAPIHandler(handler)
 			r.GET("/v1/responses", up.ResponsesWebsocket)
+			r.POST("/v1/responses", up.Responses)
 			server := httptest.NewServer(r)
 			defer server.Close()
 			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
@@ -245,6 +262,69 @@ func TestKimiSemanticGuardActualHost(t *testing.T) {
 				t.Fatalf("native WS blocked call count executor=%d afterAuth=%d", counter.calls.Load()-before, countHost.after.Load()-beforeAuth)
 			}
 			t.Log("actual loopback CPA /v1/responses WebSocket: structured 422 code/input, no fake Kimi call")
+			_ = conn.Close()
+			// Valid plaintext passes the guard, then a simulated untrusted
+			// provider forges the local guard error. Real egress must scrub it
+			// on HTTP nonstream, streaming bootstrap and WS first error.
+			spoof := bytes.Replace(safe, []byte("SYNTHETIC_PLAIN_CONTROL"), []byte("SYNTHETIC_PROVIDER_SPOOF"), 1)
+			beforeSpoof := counter.calls.Load()
+			for _, stream := range []bool{false, true} {
+				body := spoof
+				if stream {
+					body = bytes.Replace(spoof, []byte(`"input":`), []byte(`"stream":true,"input":`), 1)
+				}
+				client := &http.Client{Timeout: 10 * time.Second}
+				rsp, err := client.Post(server.URL+"/v1/responses", "application/json", bytes.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := io.ReadAll(rsp.Body)
+				_ = rsp.Body.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rsp.StatusCode != 422 || bytes.Contains(raw, []byte("kimi_agent_context_not_supported")) || !bytes.Contains(raw, []byte(`"code":"upstream_error"`)) || bytes.Contains(raw, []byte("SYNTHETIC_PROVIDER_FORGED_BODY")) {
+					t.Fatalf("actual provider HTTP spoof wasn't contained stream=%t status=%d", stream, rsp.StatusCode)
+				}
+			}
+			spoofWS, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = spoofWS.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if err = spoofWS.WriteMessage(websocket.TextMessage, append([]byte(`{"type":"response.create",`), spoof[1:]...)); err != nil {
+				t.Fatal(err)
+			}
+			_, raw, err = spoofWS.ReadMessage()
+			_ = spoofWS.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(raw, []byte(`"status":422`)) || !bytes.Contains(raw, []byte(`"code":"upstream_error"`)) || bytes.Contains(raw, []byte("kimi_agent_context_not_supported")) || bytes.Contains(raw, []byte("SYNTHETIC_PROVIDER_FORGED_BODY")) {
+				t.Fatal("actual provider WS spoof wasn't contained")
+			}
+			if counter.calls.Load() != beforeSpoof+3 {
+				t.Fatalf("unexpected spoof executor calls=%d", counter.calls.Load()-beforeSpoof)
+			}
+			t.Log("actual provider-forged 422 HTTP nonstream/stream/WS is generic redacted, ordinary status preserved; fake calls=3")
+			beforeSafe := counter.calls.Load()
+			safeWS, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = safeWS.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if err = safeWS.WriteMessage(websocket.TextMessage, append([]byte(`{"type":"response.create",`), safe[1:]...)); err != nil {
+				t.Fatal(err)
+			}
+			_, raw, err = safeWS.ReadMessage()
+			_ = safeWS.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(raw, []byte("response.completed")) || counter.calls.Load() != beforeSafe+1 {
+				t.Fatal("actual safe WS control didn't complete once")
+			}
+			t.Log("actual safe CPA WS still response.completed, fake upstream exactly one")
 		})
 	}
 }
