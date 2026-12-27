@@ -1,6 +1,6 @@
-# SOURCE-ONLY DRAFT. Not installed in the repository.
+# LOCAL REPIN CANDIDATE. Exact source commit materialized; workflow NOT installed.
 # CHIEF-C3-SOURCE-REVIEW-CORRECTIONS-20261226
-# Tested source SHA (C2): 319983b0a3401a7cc694fdf98083547a9bc62376
+# Proposed qualification source SHA (not tested): 67634c40e76a8a68ff5ccee42b5c33c93c143d97
 # Workflow-file SHA is independent of tested source SHA.
 #
 # Action pins verified 2026-12-26T08:28:48Z:
@@ -24,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Must equal 319983b0a3401a7cc694fdf98083547a9bc62376
+        description: Must equal 67634c40e76a8a68ff5ccee42b5c33c93c143d97
         required: true
         type: string
 
@@ -32,12 +32,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: c3-ws-bounded-ci-319983b0a3401a7cc694fdf98083547a9bc62376
+  group: c3-ws-bounded-ci-67634c40e76a8a68ff5ccee42b5c33c93c143d97
   cancel-in-progress: false
 
 env:
   ALLOWED_REPO: karlorz/CLIProxyAPI
-  ALLOWED_SOURCE_SHA: 319983b0a3401a7cc694fdf98083547a9bc62376
+  ALLOWED_SOURCE_SHA: 67634c40e76a8a68ff5ccee42b5c33c93c143d97
 
 jobs:
   focused-ws-tests:
@@ -59,7 +59,7 @@ jobs:
       - name: Checkout exact allowed source SHA
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 319983b0a3401a7cc694fdf98083547a9bc62376
+          ref: 67634c40e76a8a68ff5ccee42b5c33c93c143d97
           persist-credentials: false
           fetch-depth: 1
 
@@ -75,7 +75,7 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Focused race tests (C1 filter)
+      - name: Focused race tests plus current-main Kimi boundary regressions
         run: |
           set -euo pipefail
-          go test -race ./internal/pluginhost ./sdk/api/handlers ./sdk/api/handlers/openai ./internal/api -run 'LocalRequiredTransform|StreamTransform|StreamChunkRequired' -count=1
+          go test -race ./internal/pluginhost ./sdk/api/handlers ./sdk/api/handlers/openai ./internal/api -run 'LocalRequiredTransform|StreamTransform|StreamChunkRequired|KimiGuard|ReservedKimiGuard' -count=1
