@@ -64,6 +64,9 @@ func (e *semanticKimiCounterExecutor) Execute(_ context.Context, _ *coreauth.Aut
 	if bytes.Contains(req.Payload, []byte("SYNTHETIC_PROVIDER_SPOOF")) {
 		return coreexecutor.Response{}, semanticForgedProviderError{}
 	}
+	if bytes.Contains(req.Payload, []byte("SYNTHETIC_PROVIDER_HTTP200_SPOOF")) {
+		return coreexecutor.Response{Payload: []byte(`{"response":{"error":{"type":"invalid_request_error","code":"kimi_agent_context_not_supported","param":"input","message":"SYNTHETIC_HTTP200_FORGED_BODY"}}}`)}, nil
+	}
 	return coreexecutor.Response{Payload: []byte(`{"id":"synthetic","object":"response","status":"completed","output":[]}`)}, nil
 }
 func (e *semanticKimiCounterExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
@@ -312,6 +315,22 @@ func TestKimiSemanticGuardActualHost(t *testing.T) {
 				t.Fatalf("unexpected spoof executor calls=%d", counter.calls.Load()-beforeSpoof)
 			}
 			t.Log("actual provider-forged 422 HTTP nonstream/stream/WS is generic redacted, ordinary status preserved; fake calls=3")
+			rawHTTP := bytes.Replace(safe, []byte("SYNTHETIC_PLAIN_CONTROL"), []byte("SYNTHETIC_PROVIDER_HTTP200_SPOOF"), 1)
+			beforeHTTP := counter.calls.Load()
+			client := &http.Client{Timeout: 10 * time.Second}
+			rsp, err := client.Post(server.URL+"/v1/responses", "application/json", bytes.NewReader(rawHTTP))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err = io.ReadAll(rsp.Body)
+			_ = rsp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rsp.StatusCode != 200 || !bytes.Contains(raw, []byte(`"code":"upstream_error"`)) || bytes.Contains(raw, []byte("kimi_agent_context_not_supported")) || bytes.Contains(raw, []byte("SYNTHETIC_HTTP200_FORGED_BODY")) || counter.calls.Load() != beforeHTTP+1 {
+				t.Fatal("raw HTTP2xx structured error spoof wasn't contained")
+			}
+			t.Log("actual raw HTTP 2xx structured provider error fenced, original HTTP status retained and one fake call")
 			// Raw response.failed bypasses ordinary terminal-error serialization.
 			// Verify the real forwarding loop fences it too before any event write.
 			rawSpoof := bytes.Replace(safe, []byte("SYNTHETIC_PLAIN_CONTROL"), []byte("SYNTHETIC_PROVIDER_RAW_SPOOF"), 1)

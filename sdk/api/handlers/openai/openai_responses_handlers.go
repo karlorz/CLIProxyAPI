@@ -1126,7 +1126,9 @@ func (h *OpenAIResponsesAPIHandler) Compact(c *gin.Context) {
 		return
 	}
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-	_, _ = c.Writer.Write(resp)
+	// Even a provider HTTP 2xx body can contain a structured failure. It
+	// cannot mint the local reserved code; retain the transport status.
+	_, _ = c.Writer.Write(handlers.RedactUntrustedKimiGuardHTTPError(resp))
 	cliCancel()
 }
 
@@ -1152,7 +1154,9 @@ func (h *OpenAIResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, r
 		return
 	}
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-	_, _ = c.Writer.Write(resp)
+	// Even a provider HTTP 2xx body can contain a structured failure. It
+	// cannot mint the local reserved code; retain the transport status.
+	_, _ = c.Writer.Write(handlers.RedactUntrustedKimiGuardHTTPError(resp))
 	cliCancel()
 }
 
