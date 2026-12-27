@@ -299,6 +299,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			payloads := websocketJSONPayloadsFromChunk(chunk)
 			sawCompletionEvent := false
 			for i := range payloads {
+				// Raw provider events are never native request-termination errors.
+				// Fence before classification: response.failed and duplex recoverable
+				// error frames can otherwise bypass terminal-payload normalization.
+				payloads[i] = fenceResponsesWebsocketRawKimiGuard(payloads[i])
 				eventType := ojson.GetBytesNoCopy(payloads[i], "type").String()
 				if eventType == "response.subscription_usage" ||
 					(eventType == "response.metadata" && !isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...)) {
@@ -1420,6 +1424,19 @@ func normalizeResponsesWebsocketErrorCodeDoc(payloadDoc *ojson.Doc, errObjRaw []
 
 func normalizeResponsesWebsocketErrorPayload(payload []byte) ([]byte, error) {
 	return normalizeResponsesWebsocketTerminalErrorPayload(payload, nil)
+}
+
+func fenceResponsesWebsocketRawKimiGuard(payload []byte) []byte {
+	if !handlers.ContainsReservedKimiGuardCode(payload) {
+		return payload
+	}
+	errMsg := responsesWebsocketErrorMessageFromPayload(payload)
+	status := 0
+	if errMsg != nil {
+		status = errMsg.StatusCode
+	}
+	out, _ := handlers.RedactUntrustedKimiGuardWebSocketError(payload, status)
+	return out
 }
 
 func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *interfaces.ErrorMessage) ([]byte, error) {

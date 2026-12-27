@@ -73,6 +73,11 @@ func (e *semanticKimiCounterExecutor) ExecuteStream(_ context.Context, _ *coreau
 		return nil, semanticForgedProviderError{}
 	}
 	ch := make(chan coreexecutor.StreamChunk, 1)
+	if bytes.Contains(req.Payload, []byte("SYNTHETIC_PROVIDER_RAW_SPOOF")) {
+		ch <- coreexecutor.StreamChunk{Payload: []byte("event: response.failed\ndata: {\"type\":\"response.failed\",\"status\":422,\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"kimi_agent_context_not_supported\",\"param\":\"input\",\"message\":\"SYNTHETIC_RAW_FORGED_BODY\"}}}\n\n")}
+		close(ch)
+		return &coreexecutor.StreamResult{Chunks: ch}, nil
+	}
 	ch <- coreexecutor.StreamChunk{Payload: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_synthetic\",\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n")}
 	close(ch)
 	return &coreexecutor.StreamResult{Chunks: ch}, nil
@@ -307,6 +312,27 @@ func TestKimiSemanticGuardActualHost(t *testing.T) {
 				t.Fatalf("unexpected spoof executor calls=%d", counter.calls.Load()-beforeSpoof)
 			}
 			t.Log("actual provider-forged 422 HTTP nonstream/stream/WS is generic redacted, ordinary status preserved; fake calls=3")
+			// Raw response.failed bypasses ordinary terminal-error serialization.
+			// Verify the real forwarding loop fences it too before any event write.
+			rawSpoof := bytes.Replace(safe, []byte("SYNTHETIC_PLAIN_CONTROL"), []byte("SYNTHETIC_PROVIDER_RAW_SPOOF"), 1)
+			beforeRaw := counter.calls.Load()
+			rawWS, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = rawWS.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if err = rawWS.WriteMessage(websocket.TextMessage, append([]byte(`{"type":"response.create",`), rawSpoof[1:]...)); err != nil {
+				t.Fatal(err)
+			}
+			_, raw, err = rawWS.ReadMessage()
+			_ = rawWS.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(raw, []byte(`"status":422`)) || !bytes.Contains(raw, []byte(`"code":"upstream_error"`)) || bytes.Contains(raw, []byte("kimi_agent_context_not_supported")) || bytes.Contains(raw, []byte("SYNTHETIC_RAW_FORGED_BODY")) || counter.calls.Load() != beforeRaw+1 {
+				t.Fatal("raw provider failed event wasn't contained")
+			}
+			t.Log("actual raw response.failed WebSocket provider spoof contained before event write, HTTP status preserved and one fake call")
 			beforeSafe := counter.calls.Load()
 			safeWS, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
 			if err != nil {

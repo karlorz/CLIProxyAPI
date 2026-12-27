@@ -39,11 +39,16 @@ func TestReservedKimiGuardWebSocketProviderSpoof(t *testing.T) {
 			t.Fatalf("case %d: %v", i, err)
 		}
 		check(out)
+		check(fenceResponsesWebsocketRawKimiGuard([]byte(raw)))
 	}
 	ordinary := []byte(`{"type":"error","status":422,"error":{"code":"ordinary","message":"ordinary"}}`)
 	out, err := normalizeResponsesWebsocketTerminalErrorPayload(ordinary, msg)
-	if err != nil || string(out) != string(ordinary) {
+	if err != nil || string(out) != string(ordinary) || string(fenceResponsesWebsocketRawKimiGuard(ordinary)) != string(ordinary) {
 		t.Fatal("ordinary WS error changed")
+	}
+	completed := []byte(`{"type":"response.completed","response":{"id":"fixture","output":[]}}`)
+	if string(fenceResponsesWebsocketRawKimiGuard(completed)) != string(completed) {
+		t.Fatal("ordinary completion changed")
 	}
 }
 
