@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"maps"
 	"net/http"
 	"strings"
@@ -727,6 +728,72 @@ func interceptResponse(ctx context.Context, host PluginInterceptorHost, req plug
 		}
 	}
 	return host.InterceptResponse(ctx, req)
+}
+
+type requiredStreamChunkInterceptorHost interface {
+	InterceptStreamChunkRequired(context.Context, pluginapi.StreamChunkInterceptRequest, string) (pluginapi.StreamChunkInterceptResponse, error)
+}
+
+type streamChunkRequiredBudgetKey struct{}
+
+type streamChunkRequiredBudget struct {
+	callTimeout time.Duration
+	recordCap   int
+	globalCap   int
+}
+
+const (
+	// Unsized placeholders retained for explicit test injection only. Interceptor
+	// timeout is not covered by AGENTS.md local-required-transform-terminal-write
+	// and is not an operational default. Live requests receive no automatic budget.
+	unsizedPlaceholderWSRequiredCallTimeout = 5 * time.Second
+	unsizedPlaceholderWSRequiredRecordCap   = 8
+	unsizedPlaceholderWSRequiredGlobalCap   = 32
+)
+
+// WithStreamChunkRequiredBudget attaches call and lease budgets for required stream transforms.
+func WithStreamChunkRequiredBudget(ctx context.Context, callTimeout time.Duration, recordCap, globalCap int) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, streamChunkRequiredBudgetKey{}, streamChunkRequiredBudget{
+		callTimeout: callTimeout,
+		recordCap:   recordCap,
+		globalCap:   globalCap,
+	})
+}
+
+// StreamChunkRequiredBudget returns budgets attached via WithStreamChunkRequiredBudget.
+func StreamChunkRequiredBudget(ctx context.Context) (time.Duration, int, int, bool) {
+	if ctx == nil {
+		return 0, 0, 0, false
+	}
+	b, ok := ctx.Value(streamChunkRequiredBudgetKey{}).(streamChunkRequiredBudget)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	return b.callTimeout, b.recordCap, b.globalCap, true
+}
+
+// interceptStreamChunkRequired runs the checked Go-only required stream transform path.
+// Any failure returns an explicit local required-transform marker error with sanitized text
+// and never falls back to forwarding the untransformed chunk.
+func interceptStreamChunkRequired(ctx context.Context, host PluginInterceptorHost, req pluginapi.StreamChunkInterceptRequest, skipPluginID string) (pluginapi.StreamChunkInterceptResponse, error) {
+	if host == nil {
+		return pluginapi.StreamChunkInterceptResponse{}, NewLocalRequiredTransformFailureError(errors.New("required stream transform host is nil"))
+	}
+	reqHost, ok := host.(requiredStreamChunkInterceptorHost)
+	if !ok {
+		return pluginapi.StreamChunkInterceptResponse{}, NewLocalRequiredTransformFailureError(errors.New("plugin host lacks required stream transform support"))
+	}
+	resp, err := reqHost.InterceptStreamChunkRequired(ctx, req, strings.TrimSpace(skipPluginID))
+	if err != nil {
+		if IsLocalRequiredTransformFailureError(err) {
+			return pluginapi.StreamChunkInterceptResponse{}, err
+		}
+		return pluginapi.StreamChunkInterceptResponse{}, NewLocalRequiredTransformFailureError(err)
+	}
+	return resp, nil
 }
 
 func interceptStreamChunk(ctx context.Context, host PluginInterceptorHost, req pluginapi.StreamChunkInterceptRequest, skipPluginID string) pluginapi.StreamChunkInterceptResponse {

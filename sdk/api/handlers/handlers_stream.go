@@ -296,7 +296,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 				headerInitRequestBody = cloneBytes(req.Payload)
 			}
 		}
-		intercepted := interceptStreamChunk(ctx, interceptorHost, pluginapi.StreamChunkInterceptRequest{
+		headerInitReq := pluginapi.StreamChunkInterceptRequest{
 			RequestID:       lifecycle.requestID(),
 			SourceFormat:    responseProtocol,
 			Model:           modelName,
@@ -307,7 +307,22 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 			RequestBody:     headerInitRequestBody,
 			ChunkIndex:      pluginapi.StreamChunkHeaderInitIndex,
 			Metadata:        opts.Metadata,
-		}, execOptions.SkipInterceptorPluginID)
+		}
+		var intercepted pluginapi.StreamChunkInterceptResponse
+		if coreexecutor.DownstreamWebsocket(ctx) {
+			requiredResp, errHeaderInit := interceptStreamChunkRequired(ctx, interceptorHost, headerInitReq, execOptions.SkipInterceptorPluginID)
+			if errHeaderInit != nil {
+				msg := &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errHeaderInit}
+				lifecycle.completeError(execCtx, msg)
+				errChan := make(chan *interfaces.ErrorMessage, 1)
+				errChan <- msg
+				close(errChan)
+				return nil, nil, errChan
+			}
+			intercepted = requiredResp
+		} else {
+			intercepted = interceptStreamChunk(ctx, interceptorHost, headerInitReq, execOptions.SkipInterceptorPluginID)
+		}
 		applyStreamHeaders(intercepted.Headers)
 		// Snapshot synchronously before returning to the caller if a legacy (< v3)
 		// stream interceptor is active after header-init; never retain caller-owned
@@ -444,7 +459,23 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 					chunkReq.OriginalRequest = cloneBytes(streamOriginalRequest)
 					chunkReq.RequestBody = cloneBytes(streamRequestBody)
 				}
-				intercepted := interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+				var intercepted pluginapi.StreamChunkInterceptResponse
+				if coreexecutor.DownstreamWebsocket(ctx) {
+					requiredResp, errReq := interceptStreamChunkRequired(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+					if errReq != nil {
+						completionOutcome = pluginapi.RequestCompletionFailed
+						completionStatus = http.StatusBadGateway
+						completionErr = errReq
+						select {
+						case errChan <- &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errReq}:
+						case <-done:
+						}
+						return
+					}
+					intercepted = requiredResp
+				} else {
+					intercepted = interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+				}
 				applyStreamHeaders(intercepted.Headers)
 				if len(intercepted.Body) > 0 {
 					payload = cloneBytes(intercepted.Body)
@@ -678,9 +709,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		rawStreamHeaders = finalInterceptorHeaders(rawStreamHeaders, headers)
 	}
 
-	applyStreamHeaderInit := func() {
+	applyStreamHeaderInit := func() *interfaces.ErrorMessage {
 		if !streamInterceptorsActive || streamHeaderInitialized {
-			return
+			return nil
 		}
 		executedReq, executedOpts := executedRequest()
 		streamRequestHeaders = cloneHeader(executedOpts.Headers)
@@ -713,7 +744,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				}
 			}
 		}
-		intercepted := interceptStreamChunk(ctx, interceptorHost, pluginapi.StreamChunkInterceptRequest{
+		headerInitReq := pluginapi.StreamChunkInterceptRequest{
 			RequestID:       lifecycle.requestID(),
 			SourceFormat:    responseProtocol,
 			Model:           normalizedModel,
@@ -724,7 +755,17 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			RequestBody:     headerInitRequestBody,
 			ChunkIndex:      pluginapi.StreamChunkHeaderInitIndex,
 			Metadata:        executedOpts.Metadata,
-		}, execOptions.SkipInterceptorPluginID)
+		}
+		var intercepted pluginapi.StreamChunkInterceptResponse
+		if coreexecutor.DownstreamWebsocket(ctx) {
+			var errHeaderInit error
+			intercepted, errHeaderInit = interceptStreamChunkRequired(ctx, interceptorHost, headerInitReq, execOptions.SkipInterceptorPluginID)
+			if errHeaderInit != nil {
+				return &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errHeaderInit}
+			}
+		} else {
+			intercepted = interceptStreamChunk(ctx, interceptorHost, headerInitReq, execOptions.SkipInterceptorPluginID)
+		}
 		applyStreamHeaders(intercepted.Headers)
 		// Snapshot synchronously before returning to the caller if a legacy (< v3)
 		// stream interceptor is active after header-init; never retain caller-owned
@@ -736,6 +777,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		}
 		streamPayloadCtx = withStreamChunkPayloadRequestBodiesUnavailable(ctx, !streamRequestBodiesSnapshotted)
 		streamHeaderInitialized = true
+		return nil
 	}
 
 	var responseSSEValidator *sseJSONValidationState
@@ -775,7 +817,16 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				chunkReq.OriginalRequest = cloneBytes(streamOriginalRequest)
 				chunkReq.RequestBody = cloneBytes(streamRequestBody)
 			}
-			intercepted := interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+			var intercepted pluginapi.StreamChunkInterceptResponse
+			if coreexecutor.DownstreamWebsocket(ctx) {
+				requiredResp, errReq := interceptStreamChunkRequired(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+				if errReq != nil {
+					return nil, false, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errReq}
+				}
+				intercepted = requiredResp
+			} else {
+				intercepted = interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+			}
 			applyStreamHeaders(intercepted.Headers)
 			if len(intercepted.Body) > 0 {
 				payload = cloneBytes(intercepted.Body)
@@ -815,7 +866,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			}
 			if !ok {
 				streamClosedBeforeRead = true
-				applyStreamHeaderInit()
+				if errHeaderMsg := applyStreamHeaderInit(); errHeaderMsg != nil {
+					bootstrapErr = errHeaderMsg
+				}
 				return
 			}
 			if chunk.Err != nil {
@@ -825,7 +878,10 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			if len(chunk.Payload) == 0 {
 				continue
 			}
-			applyStreamHeaderInit()
+			if errHeaderMsg := applyStreamHeaderInit(); errHeaderMsg != nil {
+				bootstrapErr = errHeaderMsg
+				return
+			}
 			payload, deliverable, errMsg := transformStreamPayload(chunk.Payload, &bootstrapChunkIndex, bootstrapHistoryChunks)
 			if errMsg != nil {
 				bootstrapErr = errMsg
@@ -1065,6 +1121,40 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		}
 	}()
 	return dataChan, upstreamHeaders, errChan
+}
+
+// LocalRequiredTransformFailurePublicMessage is the fixed, sanitized downstream message
+// for a local required stream transform failure; raw causes stay internal behind Unwrap.
+const LocalRequiredTransformFailurePublicMessage = "required local stream transform failed"
+
+type localRequiredTransformFailureError struct {
+	cause error
+}
+
+func (e *localRequiredTransformFailureError) Error() string {
+	return LocalRequiredTransformFailurePublicMessage
+}
+
+func (e *localRequiredTransformFailureError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+// NewLocalRequiredTransformFailureError marks a local required stream transform failure
+// with a static downstream message and an internal-only wrapped cause.
+func NewLocalRequiredTransformFailureError(cause error) error {
+	return &localRequiredTransformFailureError{cause: cause}
+}
+
+// IsLocalRequiredTransformFailureError reports whether err carries the local required-transform marker.
+func IsLocalRequiredTransformFailureError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var target *localRequiredTransformFailureError
+	return errors.As(err, &target) && target != nil
 }
 
 type sseJSONValidationState struct {

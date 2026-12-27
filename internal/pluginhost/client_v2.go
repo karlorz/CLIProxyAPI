@@ -28,9 +28,13 @@ func (c *guardedPluginClient) CallV2(ctx context.Context, f *wire.Frame, consume
 	if ctx == nil || ctx.Done() == nil || reconfigure {
 		inner, err := c.acquire()
 		if err != nil {
+			abortStreamTransformLeaseBeforeNative(ctx)
 			return err
 		}
 		defer c.release()
+		if leaseRelease := claimStreamTransformLeaseForNative(ctx); leaseRelease != nil {
+			defer leaseRelease()
+		}
 		if finish := claimPluginCallFinish(ctx); finish != nil {
 			defer finish()
 		}
