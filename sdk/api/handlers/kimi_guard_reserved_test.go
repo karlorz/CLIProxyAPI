@@ -23,6 +23,7 @@ func TestReservedKimiGuardStructuredSpoof(t *testing.T) {
 	}{
 		{"provider exact", spoof, true},
 		{"nested", `{"response":{"error":{"code":"kimi_agent_context_not_supported"}}}`, true},
+		{"body nested", `{"body":{"error":{"code":"kimi_agent_context_not_supported"}}}`, true},
 		{"root error", `{"code":"kimi_agent_context_not_supported"}`, true},
 		{"duplicate code first", `{"error":{"code":"kimi_agent_context_not_supported","code":"ordinary"}}`, true},
 		{"duplicate code last", `{"error":{"code":"ordinary","code":"kimi_agent_context_not_supported"}}`, true},

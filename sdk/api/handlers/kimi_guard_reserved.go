@@ -71,7 +71,7 @@ func hasReservedKimiErrorObject(raw stdjson.RawMessage) bool {
 }
 
 // ContainsReservedKimiGuardCode checks the recognized outer error, nested
-// response.error, and raw error object forms. A message merely mentioning the
+// response.error, body.error, and raw error object forms. A message merely mentioning the
 // marker is not a structured error-code spoof. All local producers of the
 // reserved marker must pass the native direct-body proof above.
 func ContainsReservedKimiGuardCode(raw []byte) bool {
@@ -80,7 +80,8 @@ func ContainsReservedKimiGuardCode(raw []byte) bool {
 	if !bytes.Contains(raw, []byte(KimiGuardReservedCode)) && !bytes.Contains(raw, []byte(`\u`)) {
 		return false
 	}
-	return hasReservedKimiErrorObject(raw) || objectFieldMatches(raw, "error", hasReservedKimiErrorObject) || objectFieldMatches(raw, "response", func(v stdjson.RawMessage) bool { return objectFieldMatches(v, "error", hasReservedKimiErrorObject) })
+	nested := func(v stdjson.RawMessage) bool { return objectFieldMatches(v, "error", hasReservedKimiErrorObject) }
+	return hasReservedKimiErrorObject(raw) || objectFieldMatches(raw, "error", hasReservedKimiErrorObject) || objectFieldMatches(raw, "response", nested) || objectFieldMatches(raw, "body", nested)
 }
 
 // RedactUntrustedKimiGuardHTTPError changes only an unproven reserved code.

@@ -310,6 +310,9 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 
 	f.dataFrames++
 
+	if handlers.ContainsReservedKimiGuardCode(payload) {
+		return f.repairErrorPayload(payload)
+	}
 	if responsesSSEErrorEvent(payloadType) || responsesSSEPayloadHasErrorForEvent(streamEvent, payload) {
 		if payloadType != "" {
 			f.lastEvent = sanitizeResponsesStreamEventName(payloadType)
@@ -389,7 +392,7 @@ func responsesSSEPayloadErrorMessage(payload []byte) *interfaces.ErrorMessage {
 	if !foundStatus {
 		status = responsesSSEPayloadErrorStatus(payload)
 	}
-	errPayload := responsesAnnotateImageGenerationComplexityPayload(payload)
+	errPayload := responsesAnnotateImageGenerationComplexityPayload(handlers.RedactUntrustedKimiGuardHTTPError(payload))
 	return sanitizeResponsesStreamErrorMessage(&interfaces.ErrorMessage{StatusCode: status, Error: fmt.Errorf("%s", errPayload)})
 }
 
@@ -482,7 +485,7 @@ func (f *responsesSSEFramer) repairErrorPayload(payload []byte) []byte {
 	}
 	if failureEvent == "response.failed" {
 		chunk := handlers.BuildOpenAIResponsesStreamFailedChunk(status, errText, seq)
-		if isResponseFailedPayload && ojson.GetBytesNoCopy(payload, "response").IsObject() {
+		if isResponseFailedPayload && !handlers.ContainsReservedKimiGuardCode(payload) && ojson.GetBytesNoCopy(payload, "response").IsObject() {
 			repaired := f.repairCompletedPayload(payload)
 			respDoc := ojson.NewDoc([]byte(ojson.GetBytesNoCopy(repaired, "response").Raw))
 			_ = respDoc.Set("status", "failed")
@@ -1480,6 +1483,11 @@ func responsesStreamErrorText(errMsg *interfaces.ErrorMessage, status int) strin
 		text = strings.TrimSpace(errMsg.Error.Error())
 	}
 	trimmed := strings.TrimSpace(text)
+	// Post-commit SSE errors cannot be native request termination. Scrub the
+	// reserved marker before JSON normalization or extraction collapses duplicate keys.
+	if handlers.ContainsReservedKimiGuardCode([]byte(trimmed)) {
+		return string(handlers.RedactUntrustedKimiGuardHTTPError([]byte(trimmed)))
+	}
 	if !json.Valid([]byte(trimmed)) {
 		return truncateResponsesStreamErrorText(redactResponsesStreamErrorText(trimmed), responsesStreamErrorMessageLimit)
 	}

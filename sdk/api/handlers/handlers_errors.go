@@ -217,7 +217,11 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 	}
 
 	body := buildErrorResponseBodyWithError(status, errText, errCause, statusOverridden)
-	body = RedactUntrustedKimiGuardHTTPError(body)
+	if ContainsReservedKimiGuardCode([]byte(errText)) {
+		body = RedactUntrustedKimiGuardHTTPError([]byte(errText))
+	} else {
+		body = RedactUntrustedKimiGuardHTTPError(body)
+	}
 	// Append first to preserve upstream response logs, then drop duplicate payloads if already recorded.
 	var previous []byte
 	if existing, exists := c.Get("API_RESPONSE"); exists {
