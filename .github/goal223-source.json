@@ -1,0 +1,49 @@
+{
+  "repository": "karlorz/CLIProxyAPI",
+  "branch": "chief223/adapter-qualification-20261228",
+  "base": "451fa226b3e6b1e7eb3def52e75604b898d5d44a",
+  "source_files": {
+    "internal/runtime/executor/helps/kimi_plaintext_chat.go": "5d71b6c47c039f241eb23f94ecb69d54d4938df63fc984eca458bda060677824",
+    "internal/runtime/executor/helps/kimi_plaintext_chat_test.go": "8d0d398bbd1f947f821a7d6cd913bd56c0ec9ee0528ebc8dfec3016c976a4cd8",
+    "internal/runtime/executor/kimi_executor.go": "d19ec39d2a7432c6a3e88b68e76a1d9fa7da8824c2fa56d56948c69ad530d149",
+    "internal/runtime/executor/kimi_executor_plaintext_chat_test.go": "e9af81a3670993ca539fcd83809367183bc2b8e4f0cdcb1a48ee6457e4cd10dd",
+    "sdk/cliproxy/auth/conductor_kimi_plaintext_terminal_test.go": "094b01cec6b1ecd2a28307f06d16d1ab573c009733af77ab6e46d1b0a9580b48"
+  },
+  "expected_changed_paths": [
+    ".github/goal223-source.json",
+    ".github/scripts/goal223-verify.py",
+    ".github/workflows/goal223-adapter-qualification.yml",
+    "internal/runtime/executor/helps/kimi_plaintext_chat.go",
+    "internal/runtime/executor/helps/kimi_plaintext_chat_test.go",
+    "internal/runtime/executor/kimi_executor.go",
+    "internal/runtime/executor/kimi_executor_plaintext_chat_test.go",
+    "sdk/cliproxy/auth/conductor_kimi_plaintext_terminal_test.go"
+  ],
+  "required_tests": [
+    "TestKimiPlaintextChatRouteGateAndPins",
+    "TestKimiPlaintextChatInputPreflightAndRoundtrip",
+    "TestKimiPlaintextChatInputNegativeCases",
+    "TestKimiPlaintextChatFinalDocReadOnlyValidation",
+    "TestKimiPlaintextChatFinalDocStreamUsageAndBooleanTypes",
+    "TestKimiPlaintextChatStampPreservesDeclarationsAndStreamAgreement",
+    "TestKimiPlaintextChatHTTPClientTLSAndRedirect",
+    "TestKimiPlaintextChatReasoningEncryptedContentCompatibility",
+    "TestKimiPlaintextChatToolHistoryInterleavingPreflight",
+    "TestKimiPlaintextChatSSEEventCapArithmeticBoundaries",
+    "TestKimiPlaintextChatExecutorNonStreamAndStream",
+    "TestKimiPlaintextChatExecutorStreamFailuresNeverComplete",
+    "TestKimiPlaintextChatExecutorFailClosedZeroDispatch",
+    "TestKimiPlaintextChatExecutorUpstreamFailureAndRedirectRefusal",
+    "TestKimiPlaintextChatDefaultNativePathUnchanged",
+    "TestKimiPlaintextChatExecutorStreamUsageGateAndSSECaps",
+    "TestKimiPlaintextChatExecutorRefSchemaOrderAndTurn2Reasoning",
+    "TestKimiPlaintextTerminalRefusalNeverRetriesCredential",
+    "TestKimiPlaintextTerminalManagerTwoCredentialNoFailover"
+  ],
+  "source_packet_manifest_sha256": "b8c5d96d3702d9cc60ee915a4d80e9c83804b84c4eab3929c617fd7bb638343d",
+  "owner_approval": "e11499 answering e11492",
+  "max_job_minutes": 45,
+  "max_runs": 1,
+  "max_retries": 0,
+  "head_tree": null
+}

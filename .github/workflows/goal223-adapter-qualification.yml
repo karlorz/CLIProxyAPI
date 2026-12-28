@@ -1,0 +1,80 @@
+name: goal223-adapter-qualification
+on:
+  push:
+    branches: [chief223/adapter-qualification-20261228]
+permissions:
+  contents: read
+concurrency:
+  group: goal223-adapter-qualification-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.event.deleted == false && github.repository == 'karlorz/CLIProxyAPI' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    environment:
+      name: goal223-qualification
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout exact event source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify source and workflow identity
+        env:
+          GOAL223_EXPECTED_HEAD: ${{ vars.GOAL223_EXPECTED_HEAD }}
+          GOAL223_EXPECTED_TREE: ${{ vars.GOAL223_EXPECTED_TREE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/goal223-evidence"
+          printf '%s\n' "$GITHUB_REPOSITORY" "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | tee "$RUNNER_TEMP/goal223-evidence/run-context.txt"
+          python3 .github/scripts/goal223-verify.py identity
+      - name: Set up pinned Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - name: Check scoped formatting
+        run: |
+          set -euo pipefail
+          go version | tee "$RUNNER_TEMP/goal223-evidence/toolchain.txt"
+          test "$(go env GOVERSION)" = go1.26.10
+          files=($(python3 -c 'import json; print("\n".join(json.load(open(".github/goal223-source.json"))["source_files"]))'))
+          test "${#files[@]}" -eq 5
+          gofmt -l "${files[@]}" > "$RUNNER_TEMP/goal223-evidence/format-files.txt"
+          test ! -s "$RUNNER_TEMP/goal223-evidence/format-files.txt"
+      - name: Required adapter tests with race detection
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          { go test -json -race -count=1 -timeout=14m ./internal/runtime/executor/helps ./internal/runtime/executor ./sdk/cliproxy/auth -run '^TestKimiPlaintext' 2> "$RUNNER_TEMP/goal223-evidence/required-tests.stderr"; } | tee "$RUNNER_TEMP/goal223-evidence/required-tests.log"
+          python3 .github/scripts/goal223-verify.py go-tests "$RUNNER_TEMP/goal223-evidence/required-tests.log"
+      - name: Surrounding Kimi and terminal-error regressions
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -timeout=8m ./internal/runtime/executor/helps ./internal/runtime/executor ./sdk/cliproxy/auth -run 'Kimi|RequestTerminated|CanceledUpstream|WrapStreamResult' 2>&1 | tee "$RUNNER_TEMP/goal223-evidence/surrounding-tests.log"
+      - name: Surrounding translator regressions
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -timeout=4m ./internal/translator/common ./internal/translator/openai/openai/responses 2>&1 | tee "$RUNNER_TEMP/goal223-evidence/translator-tests.log"
+      - name: Scoped vet and server build
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          go vet ./internal/runtime/executor/helps ./internal/runtime/executor ./sdk/cliproxy/auth 2>&1 | tee "$RUNNER_TEMP/goal223-evidence/vet.log"
+          go build -o "$RUNNER_TEMP/goal223-server" ./cmd/server 2>&1 | tee "$RUNNER_TEMP/goal223-evidence/build.log"
+          sha256sum "$RUNNER_TEMP/goal223-server" | tee "$RUNNER_TEMP/goal223-evidence/build-sha256.txt"
+      - name: Upload qualification evidence
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: goal223-cpa-qualification-evidence
+          path: ${{ runner.temp }}/goal223-evidence
+          if-no-files-found: error
+          retention-days: 7

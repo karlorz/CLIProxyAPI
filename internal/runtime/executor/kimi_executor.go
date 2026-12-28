@@ -87,6 +87,9 @@ func (e *KimiExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth
 
 // HttpRequest injects Kimi credentials into the request and executes it.
 func (e *KimiExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth, req *http.Request) (*http.Response, error) {
+	if helps.KimiPlaintextChatEnabled(auth) {
+		return nil, helps.KimiPlaintextChatRefusal("raw_http_passthrough_disabled")
+	}
 	if req == nil {
 		return nil, fmt.Errorf("kimi executor: request is nil")
 	}
@@ -103,6 +106,9 @@ func (e *KimiExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth,
 
 // Execute performs a non-streaming chat completion request to Kimi.
 func (e *KimiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	if helps.KimiPlaintextChatEnabled(auth) {
+		return e.executePlaintextChatResponses(ctx, auth, req, opts)
+	}
 	from := opts.SourceFormat
 	if from.String() == "claude" {
 		if auth != nil {
@@ -245,6 +251,9 @@ func (e *KimiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 
 // ExecuteStream performs a streaming chat completion request to Kimi.
 func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
+	if helps.KimiPlaintextChatEnabled(auth) {
+		return e.executePlaintextChatResponsesStream(ctx, auth, req, opts)
+	}
 	from := opts.SourceFormat
 	if from.String() == "claude" {
 		if auth != nil {
@@ -1851,4 +1860,469 @@ func (e KimiExecutor) ForAPIKey() cliproxyauth.ProviderExecutor {
 	e.cfg = e.cfg.ForAPIKey()
 	e.ClaudeExecutor = *e.ClaudeExecutor.ForAPIKey().(*ClaudeExecutor)
 	return &e
+}
+
+// prepareKimiPlaintextChatRequest builds the K2 chat request on a verified pinned
+// route. User payload configuration runs exactly once after all built-in schema
+// and translation stages; only read-only validation follows before serialization.
+func (e *KimiExecutor) prepareKimiPlaintextChatRequest(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool) (*helps.KimiPlaintextChatPrepared, error) {
+	if opts.SourceFormat != sdktranslator.FormatOpenAIResponse || cliproxyexecutor.ResponseFormatOrSource(opts) != sdktranslator.FormatOpenAIResponse {
+		return nil, helps.KimiPlaintextChatRefusal("format_contract")
+	}
+	if opts.Alt != "" {
+		return nil, helps.KimiPlaintextChatRefusal("alt_mode")
+	}
+	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		return nil, helps.KimiPlaintextChatRefusal("compaction_trigger")
+	}
+
+	route, errRoute := helps.ValidateKimiPlaintextChatRoute(auth, req.Model, helps.PayloadRequestedModel(opts, req.Model))
+	if errRoute != nil {
+		return nil, helps.KimiPlaintextChatRefusalError(errRoute)
+	}
+	normalizedInput, allowed, errInput := helps.PrepareKimiPlaintextChatResponsesInput(req.Payload)
+	if errInput != nil {
+		return nil, helps.KimiPlaintextChatRefusalError(errInput)
+	}
+
+	from := opts.SourceFormat
+	to := sdktranslator.FromString("openai")
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	env := sdktranslator.TranslateRequestEnvelopeDoc(ctx, from, to, sdktranslator.RequestEnvelope{
+		Format: from,
+		Model:  baseModel,
+		Stream: stream,
+		Body:   normalizedInput,
+	})
+	if env.Err != nil {
+		return nil, helps.KimiPlaintextChatRefusal("request_translation_failed")
+	}
+	doc := env.Doc
+	if doc == nil {
+		doc = ojson.NewDoc(env.Body)
+	}
+	normalizeKimiToolsDoc(doc)
+	doc, errDoc := helps.PrepareKimiPlaintextChatBody(doc, route.UpstreamModel, stream)
+	if errDoc != nil {
+		return nil, helps.KimiPlaintextChatRefusalError(errDoc)
+	}
+	if errThinking := helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), "kimi", e.Identifier()); errThinking != nil {
+		return nil, helps.KimiPlaintextChatRefusal("thinking_translation_failed")
+	}
+
+	originalChat := bytes.Clone(doc.Bytes())
+	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
+	requestPath := helps.PayloadRequestPath(opts)
+	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalChat, requestedModel, requestPath, opts.Headers)
+
+	if errFinal := helps.ValidateKimiPlaintextChatFinalDoc(doc, route.UpstreamModel, stream); errFinal != nil {
+		return nil, helps.KimiPlaintextChatRefusalError(errFinal)
+	}
+	body := doc.Bytes()
+
+	httpReq, errNewRequest := http.NewRequestWithContext(ctx, http.MethodPost, route.ChatURL, bytes.NewReader(body))
+	if errNewRequest != nil {
+		return nil, helps.KimiPlaintextChatRefusal("http_request_build")
+	}
+	applyKimiHeadersWithAuth(httpReq, kimiCreds(auth), stream, auth)
+	var attrs map[string]string
+	if auth != nil {
+		attrs = auth.Attributes
+	}
+	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+
+	httpClient, errClient := helps.NewKimiPlaintextChatHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0), route)
+	if errClient != nil {
+		return nil, helps.KimiPlaintextChatRefusalError(errClient)
+	}
+
+	return &helps.KimiPlaintextChatPrepared{
+		Route:        route,
+		Body:         body,
+		Original:     bytes.Clone(req.Payload),
+		HTTPReq:      httpReq,
+		HTTPClient:   httpClient,
+		StampTargets: allowed,
+	}, nil
+}
+
+func (e *KimiExecutor) recordKimiPlaintextAPIRequest(ctx context.Context, auth *cliproxyauth.Auth, p *helps.KimiPlaintextChatPrepared) {
+	var authID, authLabel, authType, authValue string
+	if auth != nil {
+		authID = auth.ID
+		authLabel = auth.Label
+		authType, authValue = auth.AccountInfo()
+	}
+	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+		URL:       p.Route.ChatURL,
+		Method:    http.MethodPost,
+		Headers:   p.HTTPReq.Header.Clone(),
+		Body:      p.Body,
+		Provider:  e.Identifier(),
+		AuthID:    authID,
+		AuthLabel: authLabel,
+		AuthType:  authType,
+		AuthValue: authValue,
+	})
+}
+
+func (e *KimiExecutor) executePlaintextChatResponses(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+	defer reporter.TrackFailure(ctx, &err)
+
+	prepared, errPrepare := e.prepareKimiPlaintextChatRequest(ctx, auth, req, opts, false)
+	if errPrepare != nil {
+		err = errPrepare
+		return resp, err
+	}
+	reporter.SetUpstreamModel(prepared.Route.UpstreamModel)
+	reporter.SetTranslatedReasoningEffort(prepared.Body, e.Identifier())
+	httpClient := reporter.TrackHTTPClient(prepared.HTTPClient)
+	e.recordKimiPlaintextAPIRequest(ctx, auth, prepared)
+
+	httpResp, errDo := httpClient.Do(prepared.HTTPReq)
+	if errDo != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
+		if ctx.Err() != nil {
+			err = ctx.Err()
+			return resp, err
+		}
+		err = helps.KimiPlaintextChatRefusalError(errDo)
+		return resp, err
+	}
+	defer func() {
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("kimi executor: close plaintext chat response body error: %v", errClose)
+		}
+	}()
+
+	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+	if errVerify := prepared.Route.VerifyFinalResponse(httpResp); errVerify != nil {
+		err = helps.KimiPlaintextChatRefusalError(errVerify)
+		return resp, err
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(httpResp.Body, 4096))
+		if httpResp.StatusCode >= 300 && httpResp.StatusCode < 400 {
+			err = helps.KimiPlaintextChatRefusal("upstream_redirect_refused")
+		} else {
+			err = helps.KimiPlaintextChatRefusal("upstream_status_refused")
+		}
+		return resp, err
+	}
+
+	data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, helps.KimiPlaintextChatMaxResponseBytes+1))
+	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
+	if errRead != nil || int64(len(data)) > helps.KimiPlaintextChatMaxResponseBytes {
+		err = helps.KimiPlaintextChatRefusal("upstream_body_read_failed")
+		return resp, err
+	}
+	reporter.ObserveResponseModel(data)
+
+	to := sdktranslator.FromString("openai")
+	var param any
+	out := sdktranslator.TranslateNonStream(ctx, to, sdktranslator.FormatOpenAIResponse, req.Model, prepared.Original, prepared.Body, data, &param)
+	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
+		err = helps.KimiPlaintextChatRefusal("upstream_tool_translation_failed")
+		return resp, err
+	}
+	stamped, errStamp := helps.StampKimiPlaintextChatNonStream(out, prepared.StampTargets)
+	if errStamp != nil {
+		err = helps.KimiPlaintextChatRefusalError(errStamp)
+		return resp, err
+	}
+	out = helps.EnsureResponsesUsageDetails(stamped)
+	reporter.Publish(ctx, helps.ParseOpenAIUsage(data))
+
+	return cliproxyexecutor.Response{
+		Payload:    out,
+		Headers:    httpResp.Header.Clone(),
+		Incomplete: ojson.GetBytesNoCopy(out, "status").String() == "incomplete",
+	}, nil
+}
+
+func (e *KimiExecutor) executePlaintextChatResponsesStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+	defer reporter.TrackFailure(ctx, &err)
+
+	prepared, errPrepare := e.prepareKimiPlaintextChatRequest(ctx, auth, req, opts, true)
+	if errPrepare != nil {
+		err = errPrepare
+		return nil, err
+	}
+	reporter.SetUpstreamModel(prepared.Route.UpstreamModel)
+	reporter.SetTranslatedReasoningEffort(prepared.Body, e.Identifier())
+	httpClient := reporter.TrackHTTPClient(prepared.HTTPClient)
+	e.recordKimiPlaintextAPIRequest(ctx, auth, prepared)
+
+	httpResp, errDo := httpClient.Do(prepared.HTTPReq)
+	if errDo != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
+		if ctx.Err() != nil {
+			err = ctx.Err()
+			return nil, err
+		}
+		err = helps.KimiPlaintextChatRefusalError(errDo)
+		return nil, err
+	}
+
+	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+	if errVerify := prepared.Route.VerifyFinalResponse(httpResp); errVerify != nil {
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("kimi executor: close mismatched stream body error: %v", errClose)
+		}
+		err = helps.KimiPlaintextChatRefusalError(errVerify)
+		return nil, err
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(httpResp.Body, 4096))
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("kimi executor: close non-200 stream body error: %v", errClose)
+		}
+		if httpResp.StatusCode >= 300 && httpResp.StatusCode < 400 {
+			err = helps.KimiPlaintextChatRefusal("upstream_redirect_refused")
+		} else {
+			err = helps.KimiPlaintextChatRefusal("upstream_status_refused")
+		}
+		return nil, err
+	}
+
+	from := opts.SourceFormat
+	to := sdktranslator.FromString("openai")
+	originalPayload := prepared.Original
+	body := prepared.Body
+	allowed := prepared.StampTargets
+	model := req.Model
+
+	out := make(chan cliproxyexecutor.StreamChunk)
+	go func() {
+		defer close(out)
+		defer func() {
+			if errClose := httpResp.Body.Close(); errClose != nil {
+				log.Errorf("kimi executor: close plaintext chat stream body error: %v", errClose)
+			}
+		}()
+
+		scanner := bufio.NewScanner(httpResp.Body)
+		scanner.Buffer(nil, helps.KimiPlaintextChatMaxSSELineBytes+2)
+		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, sdktranslator.FormatOpenAIResponse, originalPayload)
+		var streamUsage helps.StreamUsageBuffer
+		terminalDelivered := false
+		failurePublished := false
+		var terminalFailureErr error
+
+		publishFailure := func(errFailure error) {
+			if failurePublished {
+				return
+			}
+			failurePublished = true
+			helps.RecordAPIResponseError(ctx, e.cfg, errFailure)
+			if !streamUsage.PublishFailure(ctx, reporter, errFailure) {
+				reporter.PublishFailure(ctx, errFailure)
+			}
+		}
+		failStream := func() {
+			errStream := statusErr{
+				code:            http.StatusBadGateway,
+				msg:             "Kimi plaintext chat stream did not complete cleanly",
+				requestScoped:   true,
+				streamTruncated: true,
+			}
+			terminalFailureErr = errStream
+			publishFailure(errStream)
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: errStream}:
+			case <-ctx.Done():
+			}
+		}
+		defer func() {
+			if failurePublished {
+				return
+			}
+			if terminalFailureErr != nil {
+				publishFailure(terminalFailureErr)
+				return
+			}
+			if errCtx := ctx.Err(); errCtx != nil && !terminalDelivered {
+				if !streamUsage.PublishFailure(ctx, reporter, errCtx) {
+					reporter.PublishFailure(ctx, errCtx)
+				}
+				return
+			}
+			streamUsage.Publish(ctx, reporter)
+		}()
+
+		var param any
+		helps.InitializeApplyPatchStream(ctx, to, sdktranslator.FormatOpenAIResponse, model, originalPayload, body, &param)
+		sawDone := false
+		streamFailed := false
+		streamAborted := false
+		upstreamEvent := ""
+		var frameData [][]byte
+		frameDataBytes := 0
+
+		processFrame := func() bool {
+			eventName := upstreamEvent
+			upstreamEvent = ""
+			dataLines := frameData
+			frameData = nil
+			frameDataBytes = 0
+			if len(dataLines) == 0 {
+				if openAICompatErrorEvent(eventName) {
+					failStream()
+					streamFailed = true
+					return true
+				}
+				return false
+			}
+			for _, dataLine := range dataLines {
+				if bytes.Equal(bytes.TrimSpace(dataLine), []byte("[DONE]")) && len(dataLines) > 1 {
+					failStream()
+					streamFailed = true
+					return true
+				}
+			}
+			payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+			isDone := bytes.Equal(payload, []byte("[DONE]"))
+			if isDone && openAICompatErrorEvent(eventName) {
+				failStream()
+				streamFailed = true
+				return true
+			}
+			if !isDone {
+				if _, isErr := openAICompatStreamDataError(payload, eventName); isErr {
+					failStream()
+					streamFailed = true
+					return true
+				}
+				if openAICompatErrorEvent(eventName) {
+					failStream()
+					streamFailed = true
+					return true
+				}
+			}
+
+			streamLine := append([]byte("data: "), payload...)
+			reporter.ObserveResponseModel(streamLine)
+			streamUsage.ObserveOpenAIStream(streamLine)
+			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, sdktranslator.FormatOpenAIResponse, model, originalPayload, body, streamLine, &param, claudeInputTokens)
+			for i := range chunks {
+				if helps.ApplyPatchTranslationError(param) != nil {
+					failStream()
+					streamFailed = true
+					return true
+				}
+				stamped, failureFrame, errStamp := helps.StampKimiPlaintextChatStreamChunk(chunks[i], allowed)
+				if errStamp != nil || failureFrame {
+					failStream()
+					streamFailed = true
+					return true
+				}
+				stamped = helps.EnsureResponsesUsageDetails(stamped)
+				trimmedPayload := stamped
+				if idx := bytes.Index(stamped, []byte("data:")); idx >= 0 {
+					trimmedPayload = bytes.TrimSpace(stamped[idx+len("data:"):])
+				}
+				frameType := ojson.GetBytesNoCopy(trimmedPayload, "type").String()
+				if frameType == "response.completed" || frameType == "response.incomplete" {
+					if !ojson.GetBytesNoCopy(trimmedPayload, "response.usage").IsObject() {
+						failStream()
+						streamFailed = true
+						return true
+					}
+				}
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Payload: stamped}:
+					if frameType == "response.completed" || frameType == "response.incomplete" {
+						terminalDelivered = true
+					}
+				case <-ctx.Done():
+					streamAborted = true
+					return true
+				}
+			}
+			if helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
+				streamFailed = true
+				return true
+			}
+			if isDone {
+				sawDone = true
+				return true
+			}
+			return false
+		}
+
+	scanLoop:
+		for scanner.Scan() {
+			line := scanner.Bytes()
+			if len(line) > helps.KimiPlaintextChatMaxSSELineBytes {
+				failStream()
+				streamFailed = true
+				break scanLoop
+			}
+			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) == 0 {
+				if processFrame() {
+					break scanLoop
+				}
+				continue
+			}
+			if bytes.HasPrefix(trimmed, dataTag) {
+				// Count post-colon bytes and separators before trimming stored segments.
+				rawData := trimmed[len(dataTag):]
+				if !helps.KimiPlaintextChatCanAppendEventData(frameDataBytes, len(frameData), len(rawData)) {
+					failStream()
+					streamFailed = true
+					break scanLoop
+				}
+				sep := 0
+				if len(frameData) > 0 {
+					sep = 1
+				}
+				// The guard bounds this sum by the remaining event budget.
+				frameDataBytes += sep + len(rawData)
+				frameData = append(frameData, bytes.Clone(bytes.TrimSpace(rawData)))
+				continue
+			}
+			if bytes.HasPrefix(trimmed, []byte("event:")) {
+				upstreamEvent = strings.TrimSpace(string(trimmed[len("event:"):]))
+				continue
+			}
+			if bytes.HasPrefix(trimmed, []byte(":")) || bytes.HasPrefix(trimmed, []byte("id:")) || bytes.HasPrefix(trimmed, []byte("retry:")) {
+				continue
+			}
+			if bytes.HasPrefix(trimmed, []byte("{")) {
+				if _, isErr := openAICompatStreamDataError(trimmed, upstreamEvent); isErr || openAICompatErrorEvent(upstreamEvent) {
+					failStream()
+					streamFailed = true
+					break scanLoop
+				}
+			}
+		}
+		errScan := scanner.Err()
+		if streamFailed || streamAborted {
+			return
+		}
+		if errScan != nil {
+			failStream()
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		// Fail closed unless the upstream explicitly sent [DONE] and the translator
+		// actually emitted a terminal completed/incomplete frame. Never synthesize a
+		// completed response from a truncated stream.
+		if !sawDone || !terminalDelivered {
+			failStream()
+			return
+		}
+		if helps.EndApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
+			return
+		}
+	}()
+	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
