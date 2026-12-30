@@ -259,7 +259,7 @@ func TestDrainCanceledStreamChunksTypedTransientTransport502BufferedRecordsOnce(
 	ch <- cliproxyexecutor.StreamChunk{Err: cancelAccountingTransient502Error()}
 	close(ch)
 	var outcome atomic.Int32
-	recorded := manager.drainCanceledStreamChunks(ctx, auth, nil, auth.Provider, "cancel-accounting-model", "cancel-accounting-model", cliproxyexecutor.Options{Stream: true}, false, 1, ch, &outcome)
+	recorded := manager.drainCanceledStreamChunks(ctx, auth, nil, auth.Provider, "cancel-accounting-model", "cancel-accounting-model", cliproxyexecutor.Options{Stream: true}, false, 1, ch, &outcome, false)
 	if !recorded {
 		t.Fatal("drainCanceledStreamChunks() = false, want true for buffered typed 502")
 	}
@@ -275,7 +275,7 @@ func TestDrainCanceledStreamChunksTypedTransientTransport502DelayedRecordsOnce(t
 	cancel()
 	ch := make(chan cliproxyexecutor.StreamChunk)
 	var outcome atomic.Int32
-	recorded := manager.drainCanceledStreamChunks(ctx, auth, nil, auth.Provider, "cancel-accounting-model", "cancel-accounting-model", cliproxyexecutor.Options{Stream: true}, false, 1, ch, &outcome)
+	recorded := manager.drainCanceledStreamChunks(ctx, auth, nil, auth.Provider, "cancel-accounting-model", "cancel-accounting-model", cliproxyexecutor.Options{Stream: true}, false, 1, ch, &outcome, false)
 	if recorded {
 		t.Fatal("drainCanceledStreamChunks() = true with nothing buffered")
 	}
@@ -315,7 +315,7 @@ func TestDrainCanceledStreamChunksPlainErrorsNotRecorded(t *testing.T) {
 			ch <- cliproxyexecutor.StreamChunk{Err: tc.err}
 			close(ch)
 			var outcome atomic.Int32
-			if recorded := manager.drainCanceledStreamChunks(ctx, auth, nil, auth.Provider, "cancel-accounting-model", "cancel-accounting-model", cliproxyexecutor.Options{Stream: true}, false, 1, ch, &outcome); recorded {
+			if recorded := manager.drainCanceledStreamChunks(ctx, auth, nil, auth.Provider, "cancel-accounting-model", "cancel-accounting-model", cliproxyexecutor.Options{Stream: true}, false, 1, ch, &outcome, false); recorded {
 				t.Fatal("drainCanceledStreamChunks() = true, want false")
 			}
 			if got := outcome.Load(); got != streamOutcomeNone {
