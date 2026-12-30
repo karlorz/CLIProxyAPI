@@ -236,6 +236,7 @@ func TestIssue9403_PairedTerminalErrorRecordedAfterPostErrorCancel(t *testing.T)
 	})
 
 	t.Run("unpaired_error_after_cancel_still_ignored", func(t *testing.T) {
+	unpairedErr := &Error{Code: "api_error", Message: "unpaired post-cancel error", HTTPStatus: http.StatusInternalServerError}
 		model := "issue9403-unpaired-" + uuid.NewString()
 		auth := &Auth{ID: "issue9403-unpaired-auth-" + uuid.NewString(), Provider: "aistudio", Status: StatusActive}
 		hook := &issue9403ResultHook{authID: auth.ID, results: make(chan Result, 2)}
@@ -253,7 +254,7 @@ func TestIssue9403_PairedTerminalErrorRecordedAfterPostErrorCancel(t *testing.T)
 					defer close(chunks)
 					chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("event: content_block_delta\n" + `data: {"type":"content_block_delta"}` + "\n\n")}
 					<-streamClosed
-					chunks <- cliproxyexecutor.StreamChunk{Err: pairedErr}
+					chunks <- cliproxyexecutor.StreamChunk{Err: unpairedErr}
 					// Second send on the unbuffered channel confirms drainCanceledStreamChunks
 					// already processed the unpaired error chunk.
 					chunks <- cliproxyexecutor.StreamChunk{}
