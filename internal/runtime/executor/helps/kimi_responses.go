@@ -51,7 +51,8 @@ func isResponsesToolOutput(item ojson.Result) bool {
 // When parallel function calls are emitted, Kimi requires all corresponding tool outputs
 // to follow immediately without intervening non-tool messages (e.g. developer/user messages).
 // This function defers intervening non-tool items until all outputs for the current batch
-// of function calls have been emitted, keeping the outputs contiguous.
+// of function calls have been emitted, keeping the outputs contiguous. Tool outputs without
+// a call_id are rewritten into user messages first so Kimi does not reject them as unpaired.
 func NormalizeKimiResponsesInput(body []byte) ([]byte, error) {
 	if len(body) == 0 || !ojson.ValidBytes(body) {
 		return body, nil
@@ -81,6 +82,14 @@ func NormalizeKimiResponsesInputDoc(doc *ojson.Doc) (bool, error) {
 	items := input.Array()
 	if len(items) == 0 {
 		return false, nil
+	}
+
+	sanitized, errSanitize := sanitizeKimiOrphanToolOutputsDoc(doc)
+	if errSanitize != nil {
+		return false, errSanitize
+	}
+	if sanitized {
+		items = doc.Get("input").Array()
 	}
 
 	reordered := false
@@ -170,7 +179,7 @@ func NormalizeKimiResponsesInputDoc(doc *ojson.Doc) (bool, error) {
 	}
 
 	if !reordered {
-		return false, nil
+		return sanitized, nil
 	}
 
 	rebuilt := make([]string, 0, len(result))
@@ -182,4 +191,48 @@ func NormalizeKimiResponsesInputDoc(doc *ojson.Doc) (bool, error) {
 		return false, fmt.Errorf("normalize kimi responses input: %w", errSet)
 	}
 	return true, nil
+}
+
+// sanitizeKimiOrphanToolOutputsDoc rewrites tool outputs without a call_id into user messages
+// because Kimi's Responses endpoint rejects unpaired tool outputs. Outputs with a non-empty
+// call_id are preserved so previous-response references stay intact.
+func sanitizeKimiOrphanToolOutputsDoc(doc *ojson.Doc) (bool, error) {
+	input := doc.Get("input")
+	if !input.IsArray() {
+		return false, nil
+	}
+
+	items := input.Array()
+	changed := false
+	for i := 0; i < len(items); i++ {
+		item := items[i]
+		if !isResponsesToolOutput(item) || translatorcommon.ExtractResponsesCallID(item) != "" {
+			continue
+		}
+
+		name := strings.TrimSpace(item.Get("name").String())
+		if name == "" {
+			name = "tool"
+		}
+		output := item.Get("output")
+		outputText := ""
+		if output.Type == ojson.String {
+			outputText = strings.TrimSpace(output.String())
+		} else if output.Exists() && output.Type != ojson.Null {
+			outputText = strings.TrimSpace(output.Raw)
+		}
+		if outputText == "" {
+			outputText = "(empty)"
+		}
+
+		itemPath := fmt.Sprintf("input.%d", i)
+		if errSet := doc.SetRawBytes(itemPath, []byte(`{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}`)); errSet != nil {
+			return false, fmt.Errorf("replace kimi orphan tool output %d: %w", i, errSet)
+		}
+		if errSet := doc.Set(itemPath+".content.0.text", "Tool output from "+name+":\n"+outputText); errSet != nil {
+			return false, fmt.Errorf("set kimi orphan tool output text %d: %w", i, errSet)
+		}
+		changed = true
+	}
+	return changed, nil
 }
